@@ -1,0 +1,21 @@
+# Local stack: docker compose up --build, then open http://localhost:3000
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ginplach
+      POSTGRES_PASSWORD: ginplach
+      POSTGRES_DB: ginplach
+    volumes: [pgdata:/var/lib/postgresql/data]
+  app:
+    build: .
+    depends_on: [db]
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgres://ginplach:ginplach@db:5432/ginplach
+      SESSION_SECRET: local-only-change-me
+      APP_URL: http://localhost:3000
+      NODE_ENV: development
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-you@example.com}
+volumes:
+  pgdata:

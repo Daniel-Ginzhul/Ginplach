@@ -1,0 +1,36 @@
+# One-click deploy: Render dashboard → New → Blueprint → pick this repository.
+services:
+  - type: web
+    name: ginplach
+    runtime: node
+    region: frankfurt          # closest Render region to Turkey; see README on data residency
+    plan: free
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: ginplach-db
+          property: connectionString
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: ADMIN_EMAIL
+        sync: false            # Render asks you for this when you create the blueprint
+      - key: PRICE_MODE
+        value: live
+      - key: PRICE_REFRESH_SECONDS
+        value: "300"
+      - key: DATA_REGION
+        value: eu-central (Frankfurt)
+
+databases:
+  - name: ginplach-db
+    plan: free
+    region: frankfurt
+    databaseName: ginplach
+    user: ginplach

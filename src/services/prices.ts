@@ -1,0 +1,164 @@
+import { config } from '../config';
+import { Db, pool, q } from '../db/pool';
+import { Asset } from '../lib/assets';
+
+export interface Price {
+  asset: Asset;
+  usd: number;          // dollars per unit
+  source: string;
+  isReference: boolean;
+  fetchedAt: Date;
+}
+export type PriceBook = Record<Asset, Price> & { stale: boolean };
+
+const TROY_OUNCE_GRAMS = 31.1034768;
+
+// Used only when no live price has ever been fetched (first boot without internet, or PRICE_MODE=reference).
+// Shown in the app as "reference price", never as live.
+const REFERENCE: Record<Asset, number> = {
+  USD: 1,
+  TRY: 1 / 42.5,
+  XAU: 4000 / TROY_OUNCE_GRAMS,
+  USDC: 1,
+  BENJI: 1,
+};
+
+async function getJson(url: string): Promise<any> {
+  const res = await fetch(url, { signal: AbortSignal.timeout(8000), headers: { accept: 'application/json', 'user-agent': 'ginplach/0.1' } });
+  if (!res.ok) throw new Error(`${url} -> HTTP ${res.status}`);
+  return res.json();
+}
+
+async function fetchUsdTry(): Promise<{ rate: number; source: string }> {
+  try {
+    const j = await getJson('https://open.er-api.com/v6/latest/USD');
+    const rate = Number(j?.rates?.TRY);
+    if (rate > 1) return { rate, source: 'open.er-api.com' };
+  } catch {}
+  const j = await getJson('https://api.frankfurter.app/latest?from=USD&to=TRY');
+  const rate = Number(j?.rates?.TRY);
+  if (rate > 1) return { rate, source: 'frankfurter.app (ECB)' };
+  throw new Error('no USD/TRY rate');
+}
+
+async function fetchGoldUsdPerGram(): Promise<{ usd: number; source: string }> {
+  const j = await getJson('https://api.gold-api.com/price/XAU');
+  const perOz = Number(j?.price);
+  if (perOz > 100) return { usd: perOz / TROY_OUNCE_GRAMS, source: 'gold-api.com' };
+  throw new Error('no gold price');
+}
+
+async function fetchUsdc(): Promise<{ usd: number; source: string }> {
+  const j = await getJson('https://api.coingecko.com/api/v3/simple/price?ids=usd-coin&vs_currencies=usd');
+  const usd = Number(j?.['usd-coin']?.usd);
+  if (usd > 0.9 && usd < 1.1) return { usd, source: 'coingecko.com' };
+  throw new Error('no USDC price');
+}
+
+/** Pulls live prices and stores each one that succeeded. Failures keep the previous price. */
+export async function refreshPrices(log = console.log): Promise<string[]> {
+  const stored: string[] = [];
+  if (config.priceMode === 'reference') {
+    await ensureReferencePrices();
+    return stored;
+  }
+  const insert = (asset: Asset, usd: number, source: string) =>
+    q('INSERT INTO prices (asset, usd_per_unit, source) VALUES ($1,$2,$3)', [asset, usd, source]).then(() => stored.push(asset));
+
+  const [fx, gold, usdc] = await Promise.allSettled([fetchUsdTry(), fetchGoldUsdPerGram(), fetchUsdc()]);
+  if (fx.status === 'fulfilled') await insert('TRY', 1 / fx.value.rate, fx.value.source);
+  else log(`price refresh: USD/TRY failed (${fx.reason})`);
+  if (gold.status === 'fulfilled') await insert('XAU', gold.value.usd, gold.value.source);
+  else log(`price refresh: gold failed (${gold.reason})`);
+  if (usdc.status === 'fulfilled') await insert('USDC', usdc.value.usd, usdc.value.source);
+  // BENJI is a $1.00 stable-NAV money market fund; the fund publishes no free price API.
+  await insert('BENJI', 1, 'Fund target NAV ($1.00)');
+  cache = null;
+  return stored;
+}
+
+async function ensureReferencePrices(): Promise<void> {
+  for (const asset of ['TRY', 'XAU', 'USDC', 'BENJI'] as Asset[]) {
+    const has = await q('SELECT 1 FROM prices WHERE asset = $1 LIMIT 1', [asset]);
+    if (!has.length) await q('INSERT INTO prices (asset, usd_per_unit, source, is_reference) VALUES ($1,$2,$3,TRUE)', [asset, REFERENCE[asset], 'reference']);
+  }
+}
+
+let cache: { at: number; book: PriceBook } | null = null;
+
+export async function priceBook(db: Db = pool): Promise<PriceBook> {
+  if (cache && Date.now() - cache.at < 15_000 && db === pool) return cache.book;
+  const rows = await q<{ asset: Asset; usd_per_unit: string; source: string; is_reference: boolean; fetched_at: Date }>(
+    `SELECT DISTINCT ON (asset) asset, usd_per_unit, source, is_reference, fetched_at
+       FROM prices ORDER BY asset, fetched_at DESC`,
+    [],
+    db,
+  );
+  const now = new Date();
+  const book = {
+    USD: { asset: 'USD', usd: 1, source: 'peg', isReference: false, fetchedAt: now },
+  } as unknown as PriceBook;
+  for (const a of ['TRY', 'XAU', 'USDC', 'BENJI'] as Asset[]) {
+    const r = rows.find((x) => x.asset === a);
+    book[a] = r
+      ? { asset: a, usd: Number(r.usd_per_unit), source: r.source, isReference: r.is_reference, fetchedAt: r.fetched_at }
+      : { asset: a, usd: REFERENCE[a], source: 'reference', isReference: true, fetchedAt: now };
+  }
+  const maxAge = config.priceRefreshSeconds * 3 * 1000;
+  book.stale = ['TRY', 'XAU'].some((a) => {
+    const p = book[a as Asset];
+    return p.isReference || now.getTime() - new Date(p.fetchedAt).getTime() > maxAge;
+  });
+  if (db === pool) cache = { at: Date.now(), book };
+  return book;
+}
+
+/** Lira per one unit of the asset. */
+export const tryPer = (book: PriceBook, a: Asset) => book[a].usd / book.TRY.usd;
+/** Dollars per one unit of the asset. */
+export const usdPer = (book: PriceBook, a: Asset) => book[a].usd;
+
+export interface Quote {
+  from: Asset;
+  to: Asset;
+  fromUnits: number;
+  feeUnits: number;
+  toUnits: number;
+  rate: number; // to units per from unit, before fee
+  spreadBps: number;
+}
+
+export function quote(book: PriceBook, from: Asset, to: Asset, fromUnits: number, spreadBps: number): Quote {
+  const rate = book[from].usd / book[to].usd;
+  const feeUnits = round8((fromUnits * spreadBps) / 10_000);
+  const toUnits = round8((fromUnits - feeUnits) * rate);
+  return { from, to, fromUnits: round8(fromUnits), feeUnits, toUnits, rate, spreadBps };
+}
+
+export const round8 = (n: number) => Math.round(n * 1e8) / 1e8;
+
+export function snapshot(book: PriceBook) {
+  return {
+    usd_try: round8(1 / book.TRY.usd),
+    xau_usd_per_gram: round8(book.XAU.usd),
+    usdc_usd: book.USDC.usd,
+    benji_usd: book.BENJI.usd,
+    as_of: book.XAU.fetchedAt,
+  };
+}
+
+/** Daily closing lira-per-gram for the gold chart. */
+export async function goldHistory(days = 30): Promise<{ day: string; tryPerGram: number }[]> {
+  const rows = await q<{ day: string; xau: string; try: string }>(
+    `WITH d AS (
+        SELECT date_trunc('day', fetched_at AT TIME ZONE 'Europe/Istanbul') AS day, asset,
+               (array_agg(usd_per_unit ORDER BY fetched_at DESC))[1] AS px
+          FROM prices WHERE fetched_at > now() - ($1 || ' days')::interval AND asset IN ('XAU','TRY')
+         GROUP BY 1, 2)
+     SELECT to_char(x.day, 'YYYY-MM-DD') AS day, x.px AS xau, t.px AS try
+       FROM d x JOIN d t ON t.day = x.day AND t.asset = 'TRY'
+      WHERE x.asset = 'XAU' ORDER BY x.day`,
+    [String(days)],
+  );
+  return rows.map((r) => ({ day: r.day, tryPerGram: Number(r.xau) / Number(r.try) }));
+}
