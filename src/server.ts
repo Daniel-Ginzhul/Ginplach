@@ -12,6 +12,8 @@ async function main() {
   await refreshPrices().catch((e) => console.warn('first price refresh failed:', e.message));
   const app = createApp();
   const server = app.listen(config.port, () => console.log(`Ginplach listening on ${config.appUrl} (port ${config.port})`));
+  if (/\/\/(localhost|127\.0\.0\.1)(:|$)/.test(config.appUrl) && config.isProd)
+    console.warn(`APP_URL is ${config.appUrl}: share, setup and reset links will only open on this machine. Set APP_URL to the public address.`);
   startJobs();
   const stop = () => {
     server.close(() => pool.end().then(() => process.exit(0)));

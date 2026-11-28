@@ -13,7 +13,9 @@
     "start": "node dist/server.js",
     "dev": "tsx watch src/server.ts",
     "migrate": "node dist/db/migrate-cli.js",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "test:all": "node scripts/test.js",
+    "test:unit": "node --test test/unit.test.js"
   },
   "dependencies": {
     "@fontsource-variable/fraunces": "^5.3.0",

@@ -72,6 +72,8 @@ Or with Docker:
 ADMIN_EMAIL=you@example.com docker compose up --build
 ```
 
+Share, setup and reset links are built from `APP_URL`, which defaults to `http://localhost:3000`. Those links only open on the same Mac. To open them from a phone or another computer, start with an address that device can reach, for example `APP_URL=http://192.168.1.20:3000 ADMIN_EMAIL=you@example.com docker compose up --build` (your Mac's address on the Wi-Fi), or a tunnel URL.
+
 Migrations run on start. The first time, sign up with the address in `ADMIN_EMAIL`: that account becomes the operator and gets the console.
 
 ## Launch on Render
@@ -183,9 +185,20 @@ Dockerfile, docker-compose.yml
 
 ## Tests
 
-The tests drive a running server through the real pages and API: sign-up, onboarding, deposits, conversions, rules, CSV import, goals, export, auth failures, bank creation, branding, API keys, API flows and signed webhooks. They create real accounts, so point them at a throwaway database.
+One command runs everything: unit tests on the money math and parsers (`test/unit.test.js`), end-to-end flows through the real pages and API (`test/flows.test.js`), and security and money-safety checks (`test/security.test.js`). The runner builds the app, starts it on a spare port against a throwaway database (wiped first), runs the tests and stops the app.
+
+With only Docker installed:
 
 ```bash
-SIGNUPS_PER_HOUR_PER_IP=1000 npm start &      # with ADMIN_EMAIL=operator@example.com
-BASE_URL=http://localhost:3000 OPERATOR_EMAIL=operator@example.com npm test
+docker compose -f docker-compose.test.yml run --rm tests
 ```
+
+With Node and a local Postgres:
+
+```bash
+TEST_DATABASE_URL=postgres://ginplach:ginplach@localhost:5432/ginplach_test npm run test:all
+```
+
+The database name must contain "test", because it is wiped. Never point the tests at a deployed server: they sign up an operator with a fixed test password.
+
+`test/security.test.js` states the safe behaviour for each finding of the November 2026 review, so its failures are the open fixes.
