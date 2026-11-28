@@ -5,10 +5,12 @@ import { pool } from './db/pool';
 import { startJobs } from './jobs';
 import { refreshPrices } from './services/prices';
 import { ensurePlatformTenant } from './services/tenants';
+import { ensureOperator } from './services/users';
 
 async function main() {
   await migrate();
-  await ensurePlatformTenant();
+  const platform = await ensurePlatformTenant();
+  await ensureOperator(platform.id);
   await refreshPrices().catch((e) => console.warn('first price refresh failed:', e.message));
   const app = createApp();
   const server = app.listen(config.port, () => console.log(`Ginplach listening on ${config.appUrl} (port ${config.port})`));

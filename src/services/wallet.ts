@@ -7,7 +7,7 @@ import { audit, Actor } from './audit';
 import { priceBook, quote, Quote, snapshot } from './prices';
 import { emit } from './webhooks';
 import { checkGoals } from './goals';
-import { sweepUser } from './savings';
+import { sweepQuietly } from './savings';
 
 export type Balances = Record<Asset, number>;
 
@@ -119,5 +119,5 @@ export async function convert(userId: string, from: Asset, to: Asset, unitsIn: n
 
 // savings imports wallet too; the cycle is safe because both are only used inside functions.
 async function sweepAfterDeposit(userId: string) {
-  await sweepUser(userId);
+  await sweepQuietly(userId);
 }

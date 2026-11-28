@@ -48,8 +48,9 @@ export async function getUser(id: string): Promise<User | undefined> {
 }
 
 /**
- * Customer self sign-up. If the partner bank already provisioned this email through the API,
- * signing up claims that record instead of creating a second one.
+ * Customer self sign-up. Sign-up never takes over an existing record: anyone can type any email, and
+ * nobody has proved they own it. Records the bank created (customers over the API, staff from the
+ * console) are activated only through a one-time link the bank or operator hands out.
  */
 export async function signUp(tenantId: string, input: { email: unknown; password: unknown; full_name: unknown }, isPlatform: boolean): Promise<User> {
   const email = cleanEmail(input.email);
@@ -57,26 +58,22 @@ export async function signUp(tenantId: string, input: { email: unknown; password
   const name = String(input.full_name || '').trim().slice(0, 80);
   if (name.length < 2) throw badRequest('Enter your name', 'invalid_name');
   const hash = await bcrypt.hash(password, 12);
-  // The operator (ADMIN_EMAIL) signs up like anyone else and gets partner console access to the platform.
-  const isOperator = isPlatform && !!config.adminEmail && email === config.adminEmail.trim().toLowerCase();
+  void isPlatform;
   return tx(async (c) => {
     const existing = await findUser(tenantId, email, c);
     if (existing && existing.password_hash) throw conflict('An account with that email already exists. Log in instead.', 'email_taken');
-    let user: User;
-    if (existing) {
-      user = (await q<User>(`UPDATE users SET password_hash=$2, full_name=COALESCE(NULLIF(full_name,''),$3), updated_at=now() WHERE id=$1 RETURNING *`, [existing.id, hash, name], c))[0];
-      await audit(tenantId, user.id, 'customer', 'account.claimed', {}, c);
-    } else {
-      user = (
-        await q<User>(
-          `INSERT INTO users (id, tenant_id, email, full_name, password_hash, role, is_operator) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-          [uuid(), tenantId, email, name, hash, isOperator ? 'partner_admin' : 'customer', isOperator],
-          c,
-        )
-      )[0];
-      await audit(tenantId, user.id, 'customer', 'account.created', { operator: isOperator }, c);
-      await emit(tenantId, 'customer.created', { customer: user.id, email_hash: sha256(email).slice(0, 16), via: 'app' }, c);
-    }
+    if (existing && (existing.role !== 'customer' || existing.is_operator))
+      throw conflict('This email belongs to a staff account. Use the setup link you were sent.', 'activation_required');
+    if (existing) throw conflict('Your bank has already set up an account for this email. Use the activation link your bank sent you, or ask them for a new one.', 'activation_required');
+    const user = (
+      await q<User>(
+        `INSERT INTO users (id, tenant_id, email, full_name, password_hash, role, is_operator) VALUES ($1,$2,$3,$4,$5,'customer',FALSE) RETURNING *`,
+        [uuid(), tenantId, email, name, hash],
+        c,
+      )
+    )[0];
+    await audit(tenantId, user.id, 'customer', 'account.created', {}, c);
+    await emit(tenantId, 'customer.created', { customer: user.id, email_hash: sha256(email).slice(0, 16), via: 'app' }, c);
     return user;
   });
 }
@@ -138,4 +135,39 @@ export async function useReset(t: string, password: unknown, fullName?: unknown)
 export async function deleteAccount(user: User, actor: Actor): Promise<void> {
   await audit(user.tenant_id, null, actor, 'account.deleted', { email_hash: sha256(user.email).slice(0, 16) });
   await q('DELETE FROM users WHERE id=$1', [user.id]);
+}
+
+/**
+ * The operator account (ADMIN_EMAIL) is created here, never through public sign-up. Until it has a
+ * password, every start prints a one-time setup link to the server log, which only whoever runs the
+ * server can read. Returns the link, or null when there is nothing to set up.
+ */
+export async function ensureOperator(platformTenantId: string, log = console.log): Promise<string | null> {
+  const email = (config.adminEmail || '').trim().toLowerCase();
+  if (!email) {
+    log('ADMIN_EMAIL is not set, so there is no operator account. Set it and restart to get a setup link.');
+    return null;
+  }
+  if (email === 'you@example.com') {
+    log('ADMIN_EMAIL is still the example address. Set it to your own email and restart.');
+    return null;
+  }
+  let u = await findUser(platformTenantId, email);
+  if (u && !u.is_operator) {
+    log(`An ordinary account already uses ADMIN_EMAIL (${email}). It was not made operator. Pick another ADMIN_EMAIL.`);
+    return null;
+  }
+  if (!u) {
+    u = (
+      await q<User>(
+        `INSERT INTO users (id, tenant_id, email, full_name, role, is_operator) VALUES ($1,$2,$3,'', 'partner_admin', TRUE) RETURNING *`,
+        [uuid(), platformTenantId, email],
+      )
+    )[0];
+    await audit(platformTenantId, u.id, 'system', 'operator.created', {});
+  }
+  if (u.password_hash) return null;
+  const link = await createResetLink(u.id, null, 7);
+  log(`Operator setup link for ${email} (works once, for 7 days): ${link}`);
+  return link;
 }

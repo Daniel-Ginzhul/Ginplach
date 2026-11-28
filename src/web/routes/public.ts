@@ -3,7 +3,7 @@ import { config } from '../../config';
 import { AppError, notFound } from '../../lib/errors';
 import { html } from '../../lib/html';
 import { RateLimiter } from '../../lib/security';
-import { tenantBySlug } from '../../services/tenants';
+import { getTenant, tenantBySlug } from '../../services/tenants';
 import { resetLookup, signUp, useReset, verifyLogin } from '../../services/users';
 import { chooseBank, endSession, flashRedirect, startSession } from '../session';
 import { csrf, field } from '../views/components';
@@ -162,6 +162,9 @@ publicRouter.post('/reset/:token', async (req, res) => {
   try {
     const u = await useReset(String(req.params.token), req.body.password, req.body.full_name);
     await startSession(req, res, u.id);
+    // Later visits and logins should open in this person's bank.
+    const t = await getTenant(u.tenant_id);
+    if (t) chooseBank(res, t.slug);
     res.redirect(303, u.role === 'partner_admin' ? '/console' : '/app');
   } catch (e) {
     if (e instanceof AppError && e.status < 500) return flashRedirect(req, res, `/reset/${String(req.params.token)}`, 'error', e.message);

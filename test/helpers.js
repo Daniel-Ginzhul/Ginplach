@@ -62,8 +62,16 @@ async function operator() {
   // One session for the whole run: the login limiter counts every attempt, successful or not.
   if (opCache) return opCache;
   const op = (opCache = new Browser());
-  let r = await op.post('/signup', { full_name: 'Operator', email: OPERATOR, password: 'operator password 123' });
-  if (r.location !== '/app/welcome') r = await op.post('/login', { email: OPERATOR, password: 'operator password 123' });
+  const password = process.env.OPERATOR_PASSWORD || 'operator password 123';
+  const setup = process.env.OPERATOR_SETUP_URL;
+  if (setup) {
+    // First run against a fresh database: claim the operator account through the startup link.
+    const path = new URL(setup).pathname;
+    const page = await op.get(path);
+    if (page.res.status === 200) await op.post(path, { full_name: 'Operator', password }, path);
+  }
+  if ((await op.get('/console')).res.status !== 200) await op.post('/login', { email: OPERATOR, password });
+  assert.equal((await op.get('/console')).res.status, 200, 'operator could not reach the console');
   return op;
 }
 

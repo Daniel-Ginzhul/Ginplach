@@ -194,10 +194,9 @@ test('auth: wrong password, duplicate email, CSRF, logout', async () => {
 });
 
 test('partner: console, API key, API flows, signed webhooks', { skip: !OPERATOR && 'set OPERATOR_EMAIL to the ADMIN_EMAIL of the server' }, async () => {
-  // Operator signs up (or logs in) and creates a bank with its own admin.
-  const op = new Browser();
-  let r = await op.post('/signup', { full_name: 'Operator', email: OPERATOR, password: 'operator password 123' });
-  if (r.location !== '/app/welcome') r = await op.post('/login', { email: OPERATOR, password: 'operator password 123' });
+  // Operator account is set up through the one-time link the server prints at startup.
+  const op = await require('./helpers').operator();
+  let r;
   assert.equal((await op.get('/console')).res.status, 200);
   const slug = `bank-${rnd()}`;
   r = await op.post('/console/banks', { name: 'Kuzey Test Bank', slug, admin_email: `admin-${rnd()}@example.com` }, '/console/banks');
@@ -257,16 +256,25 @@ test('partner: console, API key, API flows, signed webhooks', { skip: !OPERATOR 
   assert.ok(Number(prices.body.assets.XAU.try_per_unit) > 0);
   assert.equal((await api('GET', '/partner')).body.settings.spread_bps, 75);
 
-  // Customer provisioned by the bank, then the person signs up in the app and claims it.
+  // Customer provisioned by the bank, then the person activates it with a one-time link from the bank.
   const email = `api-${rnd()}@example.com`;
   let c = await api('POST', '/customers', { external_id: 'cust_1', email, full_name: 'Ayşe Yılmaz' });
   assert.equal(c.status, 201);
   assert.equal(c.body.has_app_login, false);
   assert.equal((await api('POST', '/customers', { external_id: 'cust_1', email })).status, 200);
+  // Public sign-up with that email is refused: only the bank's link can attach a login.
+  const grabber = new Browser();
+  await grabber.get(`/b/${slug}`);
+  r = await grabber.post('/signup', { full_name: 'Someone Else', email, password: 'someone else password' });
+  assert.notEqual(r.location, '/app/welcome');
+  assert.equal((await api('GET', '/customers/cust_1')).body.has_app_login, false);
+  const act = await api('POST', '/customers/cust_1/activation-link');
+  assert.equal(act.status, 201);
+  const actPath = new URL(act.body.url).pathname;
   const person = new Browser();
-  await person.get(`/b/${slug}`);
-  r = await person.post('/signup', { full_name: 'Ayşe Yılmaz', email, password: 'ayse long password' });
-  assert.equal(r.location, '/app/welcome');
+  r = await person.post(actPath, { full_name: 'Ayşe Yılmaz', password: 'ayse long password' }, actPath);
+  assert.equal(r.location, '/app');
+  assert.equal((await api('POST', '/customers/cust_1/activation-link')).status, 409);
   assert.equal((await api('GET', '/customers/cust_1')).body.has_app_login, true);
   // App shows the bank's brand.
   assert.match((await person.get('/app/welcome')).text, /Kuzey/);

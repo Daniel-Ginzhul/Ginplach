@@ -136,3 +136,41 @@ test('baseline: an API key only sees its own bank\'s customers', async () => {
   assert.equal((await b2.api('GET', '/customers/shared-id')).status, 404);
   assert.equal((await b2.api('POST', '/customers/shared-id/deposits', { asset: 'TRY', amount: '10' })).status, 404);
 });
+
+test('S-H3: the operator is set up through a one-time link in the server log, not public sign-up', async () => {
+  assert.ok(process.env.OPERATOR_SETUP_URL, 'no operator setup link was printed at startup');
+  const s = new Browser();
+  await s.post('/signup', { full_name: 'Grabber', email: process.env.OPERATOR_EMAIL, password: 'grabber password 1' });
+  assert.notEqual((await s.get('/console')).res.status, 200, 'public sign-up with ADMIN_EMAIL reached the console');
+});
+
+test('S-H1b: a bank-provisioned customer activates through a one-time link from the bank', async () => {
+  const b = await bank(shortSettings(['XAU']));
+  const email = `act-${rnd()}@example.com`;
+  await b.api('POST', '/customers', { external_id: 'act', email });
+  await b.api('POST', '/customers/act/deposits', { asset: 'TRY', amount: '1000.00' });
+  const link = await b.api('POST', '/customers/act/activation-link');
+  assert.equal(link.status, 201, link.text);
+  const path = new URL(link.body.url).pathname;
+  const person = new Browser();
+  const r = await person.post(path, { full_name: 'Real Person', password: 'real person password' }, path);
+  assert.equal(r.location, '/app');
+  assert.equal((await b.api('GET', '/customers/act')).body.has_app_login, true);
+  assert.equal((await new Browser().get(path)).res.status, 410, 'link works only once');
+});
+
+test('E-H1b: the API only takes plain decimal amounts like "1234.56"', async () => {
+  const b = await bank(shortSettings(['XAU']));
+  await b.api('POST', '/customers', { external_id: 'fmt', email: `fmt-${rnd()}@example.com` });
+  assert.equal((await b.api('POST', '/customers/fmt/deposits', { asset: 'TRY', amount: '1.234,56' })).status, 400);
+  assert.equal((await b.api('POST', '/customers/fmt/deposits', { asset: 'TRY', amount: '1234.56' })).status, 201);
+  assert.equal((await b.api('GET', '/customers/fmt')).body.balances.TRY, '1234.56');
+});
+
+test('E-H1c: typing "5.000" in the app deposits five thousand lira', async () => {
+  const u = await signup();
+  let r = await u.post('/app/welcome/asset', { asset: 'XAU' }, '/app/welcome');
+  r = await u.post('/app/welcome/rule', { asset: 'XAU', round_to: '500', multiplier: '1', weekly: '' }, r.location);
+  r = await u.post('/app/welcome/fund', { amount: '5.000' }, '/app/welcome?step=3');
+  assert.match((await u.get('/app')).text, /₺5\.000,00/);
+});

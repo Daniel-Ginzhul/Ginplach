@@ -67,8 +67,11 @@ async function wipe() {
     app.kill();
     process.exit(1);
   }
+  // The app prints a one-time operator setup link at startup; the tests use it to create the operator.
+  const setupUrl = (log.match(/Operator setup link for .*?: (\S+)/) || [])[1] || '';
+  const operatorPassword = 'op-' + require('node:crypto').randomBytes(9).toString('hex');
   const files = (process.env.TEST_FILES || 'test/unit.test.js test/flows.test.js test/security.test.js').split(/\s+/).filter(Boolean);
-  const status = run('node', ['--test', '--test-concurrency=1', ...files], { BASE_URL: base, OPERATOR_EMAIL: operator, DATABASE_URL: dbUrl });
+  const status = run('node', ['--test', '--test-concurrency=1', ...files], { BASE_URL: base, OPERATOR_EMAIL: operator, OPERATOR_SETUP_URL: setupUrl, OPERATOR_PASSWORD: operatorPassword, DATABASE_URL: dbUrl });
   app.kill('SIGTERM');
   if (status !== 0 && process.env.SHOW_APP_LOG === '1') console.error('\n--- app log ---\n' + log);
   process.exit(status ?? 1);

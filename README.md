@@ -74,13 +74,13 @@ ADMIN_EMAIL=you@example.com docker compose up --build
 
 Share, setup and reset links are built from `APP_URL`, which defaults to `http://localhost:3000`. Those links only open on the same Mac. To open them from a phone or another computer, start with an address that device can reach, for example `APP_URL=http://192.168.1.20:3000 ADMIN_EMAIL=you@example.com docker compose up --build` (your Mac's address on the Wi-Fi), or a tunnel URL.
 
-Migrations run on start. The first time, sign up with the address in `ADMIN_EMAIL`: that account becomes the operator and gets the console.
+Migrations run on start. On the first start the server prints a one-time operator setup link in its log (`Operator setup link for <ADMIN_EMAIL> ...`, valid 7 days). Open it to set the operator password; that account gets the console. Public sign-up never makes anyone the operator. If the link expires, restart the app to print a new one.
 
 ## Launch on Render
 
 1. On Render, choose **New → Blueprint** and point it at this repository. It reads `render.yaml` and creates the web service and a Postgres database, both in Frankfurt.
-2. When asked, set `ADMIN_EMAIL` to the email you'll sign up with. `SESSION_SECRET` is generated for you.
-3. Wait for the first deploy, open the URL Render gives you, and sign up with that email. You're the operator.
+2. When asked, set `ADMIN_EMAIL` to your own email. `SESSION_SECRET` is generated for you.
+3. Wait for the first deploy, open the service's log on Render, and open the operator setup link it printed. Set a password there. You're the operator.
 4. Go to **Console → Banks** and create a bank. You get a seven-day setup link for that bank's admin.
 5. Customers of that bank sign up at `https://<your-app>/b/<bank-slug>`, or at the bank's own domain once it's set in Brand and pointed at Render.
 
@@ -116,7 +116,11 @@ curl -X POST https://<your-app>/api/v1/customers/cust-1001/transactions \
   -d '{"transactions":[{"id":"tx-1","amount":"87.40","merchant":"Migros","occurred_at":"2026-11-20T10:15:00Z"}]}'
 ```
 
-A customer created over the API can later sign up in the app with the same email and their account is already there.
+A customer created over the API gets into the app through a one-time activation link: `POST /api/v1/customers/{external_id}/activation-link` returns a `url` valid for 7 days that you send to the customer. Public sign-up with that email is refused, so nobody can claim a provisioned account just by knowing the email.
+
+Amounts are plain decimal strings with a dot, like `"1234.56"`. Turkish-style `"1.234,56"` is rejected with a 400.
+
+Send an `Idempotency-Key` header on POST, PATCH and DELETE. A retry with the same key and body gets the first answer back (with `Idempotent-Replayed: true`) instead of moving money twice; the same key with a different body gets a 422. Keys are kept for 7 days.
 
 Full reference with request and response bodies: `/docs`.
 

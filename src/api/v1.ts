@@ -2,14 +2,14 @@ import express, { NextFunction, Request, Response, Router } from 'express';
 import { q } from '../db/pool';
 import { ALL_ASSETS, Asset, isAsset } from '../lib/assets';
 import { AppError, badRequest, notFound } from '../lib/errors';
-import { parseAmount } from '../lib/format';
+import { parseApiAmount } from '../lib/format';
 import { RateLimiter, sha256, uuid } from '../lib/security';
 import { audit } from '../services/audit';
 import { priceBook, quote, snapshot, tryPer } from '../services/prices';
 import { createRule, deleteRule, getRule, listRules, pendingSummary, publicRule, updateRule, RuleInput } from '../services/savings';
 import { getTenant, Tenant } from '../services/tenants';
 import { importTransactions, IncomingTxn } from '../services/transactions';
-import { cleanEmail, User } from '../services/users';
+import { cleanEmail, createResetLink, User } from '../services/users';
 import { balances, convert, deposit, withdraw } from '../services/wallet';
 import { emit } from '../services/webhooks';
 
@@ -40,6 +40,50 @@ apiRouter.use(async (req: Request, res: Response, next: NextFunction) => {
   req.apiTenant = t;
   req.apiKeyId = key.id;
   q(`UPDATE api_keys SET last_used_at=now() WHERE id=$1 AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')`, [key.id]).catch(() => {});
+  next();
+});
+
+// ---- Idempotency-Key: a retried POST, PATCH or DELETE replays the first answer instead of running twice ----
+apiRouter.use(async (req: Request, res: Response, next: NextFunction) => {
+  const header = req.headers['idempotency-key'];
+  if (req.method === 'GET' || req.method === 'HEAD' || header === undefined) return next();
+  const key = String(header).trim();
+  if (!/^[A-Za-z0-9._:-]{1,255}$/.test(key)) return next(new AppError(400, 'invalid_idempotency_key', 'Idempotency-Key must be 1 to 255 letters, digits or ._:-'));
+  const tenantId = req.apiTenant!.id;
+  const hash = sha256(JSON.stringify([req.method, req.path, req.body ?? null]));
+  const claimed = await q(`INSERT INTO idempotency_keys (tenant_id, key, request_hash) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING key`, [tenantId, key, hash]);
+  if (!claimed.length) {
+    const prev = (await q<{ request_hash: string; status_code: number | null; response: unknown }>(
+      `SELECT request_hash, status_code, response FROM idempotency_keys WHERE tenant_id=$1 AND key=$2`, [tenantId, key]))[0];
+    if (!prev) return next(new AppError(409, 'idempotency_in_progress', 'A request with this Idempotency-Key is still being processed. Retry shortly.'));
+    if (prev.request_hash !== hash) return next(new AppError(422, 'idempotency_mismatch', 'This Idempotency-Key was already used with a different request'));
+    if (prev.status_code === null) return next(new AppError(409, 'idempotency_in_progress', 'A request with this Idempotency-Key is still being processed. Retry shortly.'));
+    res.set('idempotent-replayed', 'true');
+    if (prev.status_code === 204) return res.status(204).end();
+    return res.status(prev.status_code).json(prev.response);
+  }
+  const save = (status: number, body: unknown) => {
+    // Server errors free the key so the bank can retry; everything else is remembered.
+    const p = status >= 500
+      ? q(`DELETE FROM idempotency_keys WHERE tenant_id=$1 AND key=$2`, [tenantId, key])
+      : q(`UPDATE idempotency_keys SET status_code=$3, response=$4 WHERE tenant_id=$1 AND key=$2`, [tenantId, key, status, body === undefined ? null : JSON.stringify(body)]);
+    p.catch((e) => console.error('idempotency store failed:', e?.message || e));
+  };
+  let saved = false;
+  const json = res.json.bind(res);
+  res.json = (body: unknown) => {
+    if (!saved) {
+      saved = true;
+      save(res.statusCode, body);
+    }
+    return json(body);
+  };
+  res.on('finish', () => {
+    if (!saved) {
+      saved = true;
+      save(res.statusCode, undefined);
+    }
+  });
   next();
 });
 
@@ -90,8 +134,9 @@ function opJson(o: any) {
 }
 
 const kurus = (v: unknown, name: string): number => {
-  const n = parseAmount(typeof v === 'number' ? v : String(v ?? ''));
-  if (n === null) throw badRequest(`${name} must be a decimal amount in lira, like "47.30"`, 'invalid_amount');
+  const n = parseApiAmount(typeof v === 'number' ? v : String(v ?? ''));
+  if (n === null) throw badRequest(`${name} must be a decimal amount in lira with a dot, like "47.30"`, 'invalid_amount');
+  if (Math.abs(n) > 10_000_000) throw badRequest(`${name} is too large: at most 10000000.00 per item`, 'invalid_amount');
   return Math.round(n * 100);
 };
 
@@ -129,7 +174,7 @@ apiRouter.get('/prices', async (_req, res) => {
 apiRouter.get('/quote', async (req, res) => {
   const { from, to } = req.query;
   if (!isAsset(from) || !isAsset(to) || from === to) throw badRequest('from and to must be two different assets', 'invalid_asset');
-  const amount = parseAmount(String(req.query.amount ?? ''));
+  const amount = parseApiAmount(String(req.query.amount ?? ''));
   if (!amount || amount <= 0) throw badRequest('amount must be above zero', 'invalid_amount');
   const qt = quote(await priceBook(), from, to, amount, req.apiTenant!.spread_bps);
   res.json({ object: 'quote', from_asset: from, to_asset: to, from_amount: String(qt.fromUnits), fee: String(qt.feeUnits), to_amount: String(qt.toUnits), rate: String(qt.rate), spread_bps: qt.spreadBps });
@@ -189,6 +234,17 @@ apiRouter.get('/customers/:externalId', async (req, res) => {
   res.json(await customerJson(await customer(req)));
 });
 
+// A one-time link the bank sends to its customer (in its own app, SMS or email) to set a password.
+// This is the only way a record created over the API gets an app login: sign-up never claims one.
+apiRouter.post('/customers/:externalId/activation-link', async (req, res) => {
+  const u = await customer(req);
+  if (u.password_hash) throw new AppError(409, 'already_activated', 'This customer already has an app login');
+  const days = 7;
+  const url = await createResetLink(u.id, null, days);
+  await audit(req.apiTenant!.id, u.id, 'api', 'customer.activation_link', {});
+  res.status(201).json({ object: 'activation_link', url, expires_at: new Date(Date.now() + days * 86400_000).toISOString() });
+});
+
 // ---------------- Transactions ----------------
 
 apiRouter.post('/customers/:externalId/transactions', async (req, res) => {
@@ -225,7 +281,7 @@ apiRouter.get('/customers/:externalId/transactions', async (req, res) => {
 
 apiRouter.post('/customers/:externalId/deposits', async (req, res) => {
   const u = await customer(req);
-  const amount = parseAmount(typeof req.body.amount === 'number' ? req.body.amount : String(req.body.amount ?? ''));
+  const amount = parseApiAmount(req.body.amount ?? '');
   if (amount === null) throw badRequest('amount is required', 'invalid_amount');
   const r = await deposit(u.id, req.body.asset ?? 'TRY', amount, 'api');
   res.status(201).json(opJson((await q('SELECT * FROM operations WHERE id=$1', [r.id]))[0]));
@@ -233,7 +289,7 @@ apiRouter.post('/customers/:externalId/deposits', async (req, res) => {
 
 apiRouter.post('/customers/:externalId/withdrawals', async (req, res) => {
   const u = await customer(req);
-  const amount = parseAmount(typeof req.body.amount === 'number' ? req.body.amount : String(req.body.amount ?? ''));
+  const amount = parseApiAmount(req.body.amount ?? '');
   if (amount === null) throw badRequest('amount is required', 'invalid_amount');
   const r = await withdraw(u.id, req.body.asset ?? 'TRY', amount, 'api');
   res.status(201).json(opJson((await q('SELECT * FROM operations WHERE id=$1', [r.id]))[0]));
@@ -243,7 +299,7 @@ apiRouter.post('/customers/:externalId/conversions', async (req, res) => {
   const u = await customer(req);
   const { from, to } = req.body;
   if (!isAsset(from) || !isAsset(to)) throw badRequest('from and to must be one of TRY, USD, XAU, USDC, BENJI', 'invalid_asset');
-  const amount = parseAmount(typeof req.body.amount === 'number' ? req.body.amount : String(req.body.amount ?? ''));
+  const amount = parseApiAmount(req.body.amount ?? '');
   if (amount === null) throw badRequest('amount is required, in units of the from asset', 'invalid_amount');
   const r = await convert(u.id, from, to, amount, 'api');
   res.status(201).json(opJson((await q('SELECT * FROM operations WHERE id=$1', [r.id]))[0]));

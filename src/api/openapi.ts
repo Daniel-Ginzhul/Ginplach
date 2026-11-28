@@ -86,6 +86,9 @@ export function openApiSpec() {
         },
         get: { tags: ['Transactions'], summary: 'Recent transactions with their round-ups', operationId: 'listTransactions', parameters: [ext, { name: 'limit', in: 'query', schema: { type: 'integer', maximum: 200 } }], responses: { '200': ok({ type: 'object' }), ...errors } },
       },
+      '/customers/{externalId}/activation-link': {
+        post: { tags: ['Customers'], summary: 'One-time link (7 days) the customer opens to set their app password. Send it to them yourself; public sign-up with a provisioned email is refused.', operationId: 'createActivationLink', parameters: [ext], responses: { '201': ok({ type: 'object', properties: { object: { const: 'activation_link' }, url: { type: 'string' }, expires_at: { type: 'string', format: 'date-time' } } }), ...errors } },
+      },
       '/customers/{externalId}/deposits': {
         post: { tags: ['Money'], summary: 'Add test money (sandbox)', operationId: 'deposit', parameters: [ext], requestBody: { required: true, ...json(ref('CashInput'), { asset: 'TRY', amount: '5000.00' }) }, responses: { '201': ok(ref('Operation')), ...errors } },
       },

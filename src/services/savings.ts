@@ -161,6 +161,7 @@ export async function updateRule(userId: string, id: string, input: RuleInput & 
     const existing = await getRule(userId, id, c);
     const t = await tenantOf(userId, c);
     const v = cleanRule({ ...input, kind: existing.kind }, existing);
+    if (v.asset !== existing.asset && !t.assets_enabled.includes(v.asset)) throw badRequest('That destination is not offered', 'asset_disabled');
     const status = input.status === undefined ? existing.status : input.status;
     if (status !== 'active' && status !== 'paused') throw badRequest('Status must be active or paused', 'invalid_status');
     let next = existing.next_run_at;
@@ -252,8 +253,21 @@ export async function applyRoundUps(userId: string): Promise<{ created: number; 
     }
     return { created, totalKurus };
   });
-  await sweepUser(userId);
+  await sweepQuietly(userId);
   return result;
+}
+
+/**
+ * Runs a sweep after money or rules have already been committed. A failure here must not turn a
+ * finished deposit, import or rule change into an error for the caller, or a retry would repeat it.
+ * Pending saves simply wait for the next sweep.
+ */
+export async function sweepQuietly(userId: string, force = false): Promise<void> {
+  try {
+    await sweepUser(userId, force);
+  } catch (e: any) {
+    console.error(`sweep for user ${userId} failed:`, e?.code || e?.message || e);
+  }
 }
 
 /**
@@ -263,7 +277,7 @@ export async function applyRoundUps(userId: string): Promise<{ created: number; 
  */
 export async function sweepUser(userId: string, force = false): Promise<{ converted: number; waiting: number }> {
   return tx(async (c) => {
-    const u = (await c.query(`SELECT u.id, t.min_purchase_kurus FROM users u JOIN tenants t ON t.id=u.tenant_id WHERE u.id=$1 FOR UPDATE OF u`, [userId])).rows[0];
+    const u = (await c.query(`SELECT u.id, t.min_purchase_kurus, t.assets_enabled FROM users u JOIN tenants t ON t.id=u.tenant_id WHERE u.id=$1 FOR UPDATE OF u`, [userId])).rows[0];
     if (!u) return { converted: 0, waiting: 0 };
     const groups = (
       await c.query(`SELECT asset, SUM(amount_kurus)::bigint AS total, array_agg(id) AS ids FROM contributions WHERE user_id=$1 AND status='pending' GROUP BY asset ORDER BY asset`, [userId])
@@ -272,6 +286,11 @@ export async function sweepUser(userId: string, force = false): Promise<{ conver
     let waiting = 0;
     for (const g of groups) {
       const total = Number(g.total);
+      // The bank stopped offering this destination: keep the saves pending rather than fail.
+      if (!(u.assets_enabled as string[]).includes(g.asset)) {
+        waiting += total;
+        continue;
+      }
       if (!force && total < Number(u.min_purchase_kurus)) {
         waiting += total;
         continue;
@@ -304,7 +323,7 @@ export async function runDueRecurring(now = new Date()): Promise<number> {
     users.add(r.user_id);
   }
   // Scheduled saves don't wait for the minimum: the customer chose that amount.
-  for (const u of users) await sweepUser(u, true);
+  for (const u of users) await sweepQuietly(u, true);
   return due.length;
 }
 
