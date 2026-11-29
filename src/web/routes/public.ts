@@ -27,7 +27,7 @@ publicRouter.get('/', (req, res) => {
     <div class="landing-copy">
       <p class="eyebrow">${t.name}</p>
       <h1 class="display">Every purchase leaves a little gold behind.</h1>
-      <p class="lede">Round up your card spending and put the change into gold, dollars, USDC or a US Treasury fund. It happens on its own, at live prices, so your savings stop melting with the lira.</p>
+      <p class="lede">Round up your card spending and put the change into gold, dollars, USDC or a US Treasury fund. It happens on its own, at market prices, so your savings stop melting with the lira.</p>
       <div class="actions"><a class="btn" href="/signup">Create account</a><a class="btn ghost" href="/login">Log in</a></div>
       ${req.query.deleted ? html`<p class="hint">Your account was deleted.</p>` : ''}
     </div>
@@ -51,7 +51,7 @@ publicRouter.get('/', (req, res) => {
         <div class="actions"><a class="btn ghost" href="/docs">API reference</a><a class="link" href="/console">Partner console</a></div>
       </section>`
     : ''}
-  <footer class="foot"><span>${t.name}${t.is_platform ? '' : html` · powered by Ginplach`}</span><span>Sandbox: test money only. Prices are live.</span>${t.support_email ? html`<a href="mailto:${t.support_email}">${t.support_email}</a>` : ''}</footer>`;
+  <footer class="foot"><span>${t.name}${t.is_platform ? '' : html` · powered by Ginplach`}</span><span>Sandbox: test money only.</span>${t.support_email ? html`<a href="mailto:${t.support_email}">${t.support_email}</a>` : ''}</footer>`;
   res.send(layout(req, { title: 'Save in gold', body, wide: true }));
 });
 

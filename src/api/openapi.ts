@@ -4,6 +4,7 @@ import { EVENT_TYPES } from '../services/webhooks';
 const assetEnum = ['TRY', 'USD', 'XAU', 'USDC', 'BENJI'];
 const saveAssetEnum = ['USD', 'XAU', 'USDC', 'BENJI'];
 const dec = (example: string, description?: string) => ({ type: 'string', pattern: '^-?\\d+(\\.\\d+)?$', example, ...(description ? { description } : {}) });
+const priceStatus = { enum: ['live', 'stale', 'reference'], description: 'live: from a price feed within the last three refresh cycles; stale: from a feed but older; reference: built-in fallback, not a market price' };
 const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` });
 const json = (schema: any, example?: any) => ({ content: { 'application/json': { schema, ...(example ? { example } : {}) } } });
 const ok = (schema: any, description = 'OK', example?: any) => ({ description, ...json(schema, example) });
@@ -146,8 +147,8 @@ export function openApiSpec() {
       responses: { Error: { description: 'Error', ...json(ref('Error')) } },
       schemas: {
         Error: { type: 'object', properties: { error: { type: 'object', properties: { code: { type: 'string' }, message: { type: 'string' } } } } },
-        Prices: { type: 'object', properties: { usd_try: dec('42.5000'), stale: { type: 'boolean' }, assets: { type: 'object', additionalProperties: { type: 'object', properties: { try_per_unit: dec('5466.120000'), usd_per_unit: dec('128.600000'), source: { type: 'string' }, reference: { type: 'boolean' }, as_of: { type: 'string', format: 'date-time' } } } } } },
-        Quote: { type: 'object', properties: { from_asset: { enum: assetEnum }, to_asset: { enum: assetEnum }, from_amount: dec('1000'), fee: dec('5'), to_amount: dec('0.18203'), rate: dec('0.000182'), spread_bps: { type: 'integer' } } },
+        Prices: { type: 'object', properties: { usd_try: dec('42.5000'), stale: { type: 'boolean' }, assets: { type: 'object', additionalProperties: { type: 'object', properties: { try_per_unit: dec('5466.120000'), usd_per_unit: dec('128.600000'), source: { type: 'string' }, reference: { type: 'boolean' }, as_of: { type: 'string', format: 'date-time' }, status: priceStatus, live: { type: 'boolean' }, try_price_status: priceStatus } } } } },
+        Quote: { type: 'object', properties: { from_asset: { enum: assetEnum }, to_asset: { enum: assetEnum }, from_amount: dec('1000'), fee: dec('5'), to_amount: dec('0.18203'), rate: dec('0.000182'), spread_bps: { type: 'integer' }, price_status: priceStatus, prices_live: { type: 'boolean' } } },
         CustomerInput: { type: 'object', required: ['external_id', 'email'], properties: { external_id: { type: 'string', maxLength: 64 }, email: { type: 'string', format: 'email' }, full_name: { type: 'string' }, phone: { type: 'string' } } },
         Customer: {
           type: 'object',

@@ -5,7 +5,7 @@ import { AppError, badRequest, notFound } from '../lib/errors';
 import { parseApiAmount } from '../lib/format';
 import { RateLimiter, sha256, uuid } from '../lib/security';
 import { audit } from '../services/audit';
-import { priceBook, quote, snapshot, tryPer } from '../services/prices';
+import { liraPriceState, pairPriceState, priceBook, priceState, quote, snapshot, tryPer } from '../services/prices';
 import { createRule, deleteRule, getRule, listRules, pendingSummary, publicRule, updateRule, RuleInput } from '../services/savings';
 import { getTenant, Tenant } from '../services/tenants';
 import { importTransactions, IncomingTxn } from '../services/transactions';
@@ -165,7 +165,18 @@ apiRouter.get('/prices', async (_req, res) => {
     stale: book.stale,
     usd_try: money(1 / book.TRY.usd, 4),
     assets: Object.fromEntries(
-      ALL_ASSETS.map((a) => [a, { try_per_unit: money(tryPer(book, a), 6), usd_per_unit: money(book[a].usd, 6), source: book[a].source, reference: book[a].isReference, as_of: book[a].fetchedAt }]),
+      ALL_ASSETS.map((a) => [a, {
+        try_per_unit: money(tryPer(book, a), 6),
+        usd_per_unit: money(book[a].usd, 6),
+        source: book[a].source,
+        reference: book[a].isReference,
+        as_of: book[a].fetchedAt,
+        // status of usd_per_unit: live, stale (feed price older than 3 refresh cycles) or reference (built-in fallback)
+        status: priceState(book, a),
+        live: priceState(book, a) === 'live',
+        // try_per_unit also depends on the dollar-lira rate
+        try_price_status: liraPriceState(book, a),
+      }]),
     ),
     snapshot: snapshot(book),
   });
@@ -176,8 +187,10 @@ apiRouter.get('/quote', async (req, res) => {
   if (!isAsset(from) || !isAsset(to) || from === to) throw badRequest('from and to must be two different assets', 'invalid_asset');
   const amount = parseApiAmount(String(req.query.amount ?? ''));
   if (!amount || amount <= 0) throw badRequest('amount must be above zero', 'invalid_amount');
-  const qt = quote(await priceBook(), from, to, amount, req.apiTenant!.spread_bps);
-  res.json({ object: 'quote', from_asset: from, to_asset: to, from_amount: String(qt.fromUnits), fee: String(qt.feeUnits), to_amount: String(qt.toUnits), rate: String(qt.rate), spread_bps: qt.spreadBps });
+  const book = await priceBook();
+  const qt = quote(book, from, to, amount, req.apiTenant!.spread_bps);
+  const status = pairPriceState(book, from, to);
+  res.json({ object: 'quote', from_asset: from, to_asset: to, from_amount: String(qt.fromUnits), fee: String(qt.feeUnits), to_amount: String(qt.toUnits), rate: String(qt.rate), spread_bps: qt.spreadBps, price_status: status, prices_live: status === 'live' });
 });
 
 // ---------------- Partner ----------------

@@ -65,7 +65,7 @@ consoleRouter.get('/', async (req, res) => {
   }
   const body = html`
   <h1>${req.tenant.name}</h1>
-  <p class="lede">Last 30 days. Values at today's prices.</p>
+  <p class="lede">Last 30 days. Values at the latest prices.</p>
   <section class="kpis">
     <div><span class="label">Customers</span><span class="kpi">${num(c.customers, 0)}</span><span class="hint">${c.new30} new · ${c.with_login} use the app</span></div>
     <div><span class="label">Held for customers</span><span class="kpi">${tryValue(aum)}</span><span class="hint">${units('XAU', heldOf('XAU'))} gold</span></div>

@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const { roundUp, nextRun } = require('../dist/services/savings');
 const { parseStatement, statementToTxns } = require('../dist/services/transactions');
 const { parseAmount } = require('../dist/lib/format');
-const { quote } = require('../dist/services/prices');
+const { quote, priceState, liraPriceState, isBookStale, priceTag } = require('../dist/services/prices');
 const { signature } = require('../dist/services/webhooks');
 const { contrast } = require('../dist/services/tenants');
 const { hmac } = require('../dist/lib/security');
@@ -97,4 +97,40 @@ test('webhook signature: t=<ts>,v1=HMAC-SHA256(secret, "t.body")', () => {
 test('brand contrast check', () => {
   assert.ok(contrast('#000000', '#FFFFFF') > 20);
   assert.ok(contrast('#777777', '#888888') < 1.5);
+});
+
+// Fix 6: a price is only "live" when it came from a feed recently.
+const HOUR = 3600 * 1000;
+const timedBook = (ages = {}, refs = []) => {
+  const now = Date.now();
+  const p = (asset, usd) => ({ asset, usd, source: 'feed', isReference: refs.includes(asset), fetchedAt: new Date(now - (ages[asset] || 0)) });
+  return { USD: p('USD', 1), TRY: p('TRY', 1 / 42.37), XAU: p('XAU', 117.35), USDC: p('USDC', 0.9998), BENJI: p('BENJI', 1), stale: false };
+};
+
+test('prices: a fresh feed price is live; one older than three refresh cycles is out of date', () => {
+  assert.equal(priceState(timedBook(), 'XAU'), 'live');
+  assert.equal(priceState(timedBook({ XAU: 2 * HOUR }), 'XAU'), 'stale');
+});
+
+test('prices: a built-in fallback price is never live, however new', () => {
+  assert.equal(priceState(timedBook({}, ['XAU']), 'XAU'), 'reference');
+  assert.equal(priceState(timedBook({}, ['TRY']), 'USD'), 'live', 'the dollar is the peg');
+});
+
+test('prices: a lira price is only as live as the dollar-lira rate under it', () => {
+  assert.equal(liraPriceState(timedBook({ TRY: 2 * HOUR }), 'XAU'), 'stale');
+  assert.equal(liraPriceState(timedBook({ XAU: 2 * HOUR }, ['TRY']), 'XAU'), 'reference');
+  assert.equal(liraPriceState(timedBook(), 'XAU'), 'live');
+});
+
+test('prices: an out-of-date USDC price marks the price book stale', () => {
+  assert.equal(isBookStale(timedBook()), false);
+  assert.equal(isBookStale(timedBook({ USDC: 2 * HOUR })), true);
+  assert.equal(isBookStale(timedBook({}, ['TRY'])), true);
+});
+
+test('prices: labels say "out of date" or "reference price, not live", and nothing for live', () => {
+  assert.equal(priceTag('live'), '');
+  assert.match(priceTag('stale'), /out of date/);
+  assert.match(priceTag('reference'), /reference price, not live/);
 });

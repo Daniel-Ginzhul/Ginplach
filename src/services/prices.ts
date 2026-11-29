@@ -14,7 +14,7 @@ export type PriceBook = Record<Asset, Price> & { stale: boolean };
 const TROY_OUNCE_GRAMS = 31.1034768;
 
 // Used only when no live price has ever been fetched (first boot without internet, or PRICE_MODE=reference).
-// Shown in the app as "reference price", never as live.
+// Shown in the app as "reference price, not live" (see priceState and priceTag).
 const REFERENCE: Record<Asset, number> = {
   USD: 1,
   TRY: 1 / 42.5,
@@ -104,13 +104,41 @@ export async function priceBook(db: Db = pool): Promise<PriceBook> {
       ? { asset: a, usd: Number(r.usd_per_unit), source: r.source, isReference: r.is_reference, fetchedAt: r.fetched_at }
       : { asset: a, usd: REFERENCE[a], source: 'reference', isReference: true, fetchedAt: now };
   }
-  const maxAge = config.priceRefreshSeconds * 3 * 1000;
-  book.stale = ['TRY', 'XAU'].some((a) => {
-    const p = book[a as Asset];
-    return p.isReference || now.getTime() - new Date(p.fetchedAt).getTime() > maxAge;
-  });
+  book.stale = isBookStale(book, now);
   if (db === pool) cache = { at: Date.now(), book };
   return book;
+}
+
+/** live: from a feed within the last three refresh cycles. stale: from a feed, but older. reference: the built-in fallback. */
+export type PriceState = 'live' | 'stale' | 'reference';
+const RANK: Record<PriceState, number> = { live: 0, stale: 1, reference: 2 };
+const worst = (...s: PriceState[]): PriceState => s.reduce((a, b) => (RANK[b] > RANK[a] ? b : a), 'live');
+
+export function priceState(book: PriceBook, a: Asset, now: Date = new Date()): PriceState {
+  if (a === 'USD') return 'live'; // the dollar is the unit everything is priced in
+  const p = book[a];
+  if (p.isReference) return 'reference';
+  const maxAge = config.priceRefreshSeconds * 3 * 1000;
+  return now.getTime() - new Date(p.fetchedAt).getTime() > maxAge ? 'stale' : 'live';
+}
+
+/** A lira price of an asset depends on that asset's dollar price and on the dollar-lira rate. */
+export const liraPriceState = (book: PriceBook, a: Asset, now: Date = new Date()): PriceState =>
+  worst(priceState(book, a, now), priceState(book, 'TRY', now));
+
+/** The rate between two assets is only as live as the older of their two prices. */
+export const pairPriceState = (book: PriceBook, from: Asset, to: Asset, now: Date = new Date()): PriceState =>
+  worst(priceState(book, from, now), priceState(book, to, now));
+
+/** True when any price that comes from a live feed (lira, gold, USDC) is out of date or a fallback. */
+export const isBookStale = (book: PriceBook, now: Date = new Date()) =>
+  (['TRY', 'XAU', 'USDC'] as Asset[]).some((a) => priceState(book, a, now) !== 'live');
+
+/** The words shown next to a price that is not live. Empty for a live price. */
+export function priceTag(state: PriceState): string {
+  if (state === 'stale') return 'out of date';
+  if (state === 'reference') return 'reference price, not live';
+  return '';
 }
 
 /** Lira per one unit of the asset. */
@@ -144,6 +172,7 @@ export function snapshot(book: PriceBook) {
     usdc_usd: book.USDC.usd,
     benji_usd: book.BENJI.usd,
     as_of: book.XAU.fetchedAt,
+    stale: isBookStale(book),
   };
 }
 

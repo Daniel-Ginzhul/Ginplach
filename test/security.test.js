@@ -174,3 +174,47 @@ test('E-H1c: typing "5.000" in the app deposits five thousand lira', async () =>
   r = await u.post('/app/welcome/fund', { amount: '5.000' }, '/app/welcome?step=3');
   assert.match((await u.get('/app')).text, /₺5\.000,00/);
 });
+
+// Fix 6 (prices): the test server runs with PRICE_MODE=reference, so every lira, gold and USDC
+// price it shows is the built-in fallback. No page or API answer may present those as live.
+const LIVE_CLAIM = /prices are live|live prices?\b|Live from|real, live|Prices you buy at are real|today's prices/i;
+const textOf = (h) => h.replace(/<script[\s\S]*?<\/script>/g, '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+
+test('Fix 6: pages never call a fallback price live, and label it where it is shown', async () => {
+  const u = await signup();
+  let r = await u.post('/app/welcome/asset', { asset: 'XAU' }, '/app/welcome');
+  r = await u.post('/app/welcome/rule', { asset: 'XAU', round_to: '500', multiplier: '1', weekly: '' }, r.location);
+  r = await u.post('/app/welcome/fund', { amount: '1000' }, '/app/welcome?step=3');
+  const pages = {
+    home: (await u.get('/app')).text,
+    move: (await u.get('/app/move')).text,
+    gold: (await u.get('/app/wallet/XAU')).text,
+    review: (await u.post('/app/move/review', { from: 'TRY', to: 'XAU', amount: '100' }, '/app/move')).text,
+    landing: (await new Browser().get('/')).text,
+    add: (await u.get('/app/add')).text,
+  };
+  for (const [name, h] of Object.entries(pages)) {
+    const m = textOf(h).match(LIVE_CLAIM);
+    assert.equal(m, null, `${name} page says "${m && m[0]}" while prices are fallback prices`);
+  }
+  for (const name of ['home', 'move', 'gold', 'review']) {
+    assert.match(textOf(pages[name]), /reference price, not live/i, `${name} page shows a fallback price without saying so`);
+  }
+  const quote = JSON.parse((await u.get('/app/move/quote?from=TRY&to=XAU&amount=100')).text);
+  assert.match(quote.text, /reference price, not live/i, `live quote text: ${quote.text}`);
+});
+
+test('Fix 6: the API marks each fallback price as not live, and quotes say so too', async () => {
+  const b = await bank(shortSettings(['XAU', 'USDC']));
+  const p = (await b.api('GET', '/prices')).body;
+  assert.equal(p.stale, true);
+  for (const a of ['TRY', 'XAU', 'USDC']) {
+    assert.equal(p.assets[a].status, 'reference', `${a} status ${p.assets[a].status}`);
+    assert.equal(p.assets[a].live, false, `${a} reported as live`);
+  }
+  assert.equal(p.assets.USD.live, true, 'the dollar is the peg and always live');
+  assert.equal(p.snapshot.stale, true, 'price snapshot (stored on every operation) hides that prices were not live');
+  const q = (await b.api('GET', '/quote?from=TRY&to=XAU&amount=100')).body;
+  assert.equal(q.prices_live, false, `quote: ${JSON.stringify(q)}`);
+  assert.equal(q.price_status, 'reference');
+});

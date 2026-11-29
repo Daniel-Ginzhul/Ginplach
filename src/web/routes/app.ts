@@ -6,7 +6,7 @@ import { ago, date, dateTime, fullDate, lira, num, parseAmount, parseLiraToKurus
 import { html, raw, SafeHtml } from '../../lib/html';
 import { uuid } from '../../lib/security';
 import { audit } from '../../services/audit';
-import { goldHistory, priceBook, PriceBook, tryPer } from '../../services/prices';
+import { goldHistory, liraPriceState, pairPriceState, priceBook, PriceBook, priceTag, tryPer } from '../../services/prices';
 import {
   createRule, deleteRule, getRule, listRules, MULTIPLIERS, pendingSummary, Rule, ROUND_TO_OPTIONS, skipNext, sweepUser, updateRule, WEEKDAYS,
 } from '../../services/savings';
@@ -47,8 +47,22 @@ function valueTry(book: PriceBook, a: Asset, u: number) {
 
 function priceLine(book: PriceBook, a: Asset): string {
   if (a === 'TRY') return '';
-  if (a === 'XAU') return `${tryValue(tryPer(book, 'XAU'))} per gram`;
-  return `${tryValue(tryPer(book, a))} per ${a === 'USD' ? 'dollar' : 'token'}`;
+  const tag = priceTag(liraPriceState(book, a));
+  const per = a === 'XAU' ? 'gram' : a === 'USD' ? 'dollar' : 'token';
+  return `${tryValue(tryPer(book, a))} per ${per}${tag ? ` (${tag})` : ''}`;
+}
+
+/** One sentence on where a price came from and whether it is live. */
+function priceSource(book: PriceBook, a: Asset): string {
+  const p = book[a];
+  const state = liraPriceState(book, a);
+  const fx = book.TRY;
+  if (state === 'reference') return `Reference price, not live: the price feed has not answered yet.`;
+  if (state === 'stale') {
+    const old = new Date(p.fetchedAt) < new Date(fx.fetchedAt) || a === 'TRY' ? p : fx;
+    return `Price out of date: last updated ${ago(old.fetchedAt)} from ${old.source}.`;
+  }
+  return `Live from ${p.source}, ${ago(p.fetchedAt)}.`;
 }
 
 // Onboarding: anyone who hasn't finished it lands there first.
@@ -91,7 +105,7 @@ appRouter.get('/', async (req, res) => {
   ${isEmpty
     ? html`<section class="panel callout">
         <h2>Start with some test money</h2>
-        <p>Add lira or dollars to your sandbox balance, then move it into gold, USDC or the Treasury fund at live prices. Nothing here touches real money.</p>
+        <p>Add lira or dollars to your sandbox balance, then move it into gold, USDC or the Treasury fund at market prices. Nothing here touches real money.</p>
         <a class="btn" href="/app/add">Add test money</a>
       </section>`
     : ''}
@@ -118,7 +132,7 @@ appRouter.get('/', async (req, res) => {
       <h2 class="section-title">Gold, lira per gram</h2>
       <p class="fig-lg">${tryValue(tryPer(book, 'XAU'))}</p>
       ${lineChart(history.map((h) => h.tryPerGram), { label: 'Gold price over the last 30 days', h: 70 })}
-      <p class="hint">${book.XAU.isReference ? 'Reference price. The live feed has not answered yet.' : `Live from ${book.XAU.source}, ${ago(book.XAU.fetchedAt)}.`} Dollar at ${tryValue(1 / book.TRY.usd)}.</p>
+      <p class="hint">${priceSource(book, 'XAU')} Dollar at ${tryValue(1 / book.TRY.usd)}${priceTag(liraPriceState(book, 'USD')) ? ` (${priceTag(liraPriceState(book, 'USD'))})` : ''}.</p>
     </section>
     <section class="panel">
       <h2 class="section-title">Goals</h2>
@@ -174,7 +188,7 @@ appRouter.get('/add', async (req, res) => {
   const body = html`
   <a class="back" href="/app">← Home</a>
   <h1>Add test money</h1>
-  <p class="lede">This is a sandbox. The money is pretend, so you can try everything without a bank account. Prices you buy at are real.</p>
+  <p class="lede">This is a sandbox. The money is pretend, so you can try everything without a bank account. Prices come from market feeds, and the app tells you when one is out of date.</p>
   <form method="post" action="/app/add" class="form narrow">
     ${csrf(req)}
     <div class="seg" role="radiogroup" aria-label="Currency">
@@ -231,7 +245,7 @@ appRouter.get('/move', async (req, res) => {
   const toDefault = isAsset(req.query.to) && list.includes(req.query.to) ? req.query.to : list.find((a) => a !== from) || 'XAU';
   const body = html`
   <h1>Move money</h1>
-  <p class="lede">Convert between your wallets at the live price. ${req.tenant.spread_bps ? `${req.tenant.name} charges ${num(req.tenant.spread_bps / 100, 2)}% per conversion.` : 'No conversion fee.'}</p>
+  <p class="lede">Convert between your wallets at the latest price. ${req.tenant.spread_bps ? `${req.tenant.name} charges ${num(req.tenant.spread_bps / 100, 2)}% per conversion.` : 'No conversion fee.'}</p>
   <form method="post" action="/app/move/review" class="form narrow" id="move-form">
     ${csrf(req)}
     ${field('From', html`<select name="from" id="from">${assetOptions(list, from, b)}</select>`)}
@@ -243,9 +257,9 @@ appRouter.get('/move', async (req, res) => {
     <button class="btn wide">Review</button>
   </form>
   <section class="panel prices">
-    <h2 class="section-title">Live prices</h2>
+    <h2 class="section-title">${book.stale ? 'Prices' : 'Live prices'}</h2>
     <dl>${(['XAU', 'USD', 'USDC', 'BENJI'] as Asset[]).filter((a) => list.includes(a)).map((a) => html`<div><dt>${ASSETS[a].name}</dt><dd class="fig">${priceLine(book, a)}</dd></div>`)}</dl>
-    <p class="hint">${book.stale ? 'Some prices are not live right now; conversions use the last known price.' : `Updated ${ago(book.XAU.fetchedAt)}.`}</p>
+    <p class="hint">${book.stale ? 'Some prices are not live right now, as marked above. Conversions use the last known price.' : `Updated ${ago(book.XAU.fetchedAt)}.`}</p>
   </section>`;
   res.send(page(req, 'Move money', body, 'move'));
 });
@@ -265,11 +279,22 @@ appRouter.get('/move/quote', async (req, res) => {
   try {
     const { from, to, amount } = parseMove(req, req.query);
     const qt = await previewConversion(req.user!.id, from, to, amount);
-    res.json({ ok: true, text: `You get about ${units(to, qt.toUnits)}${qt.feeUnits ? `, after a ${units(from, qt.feeUnits)} fee` : ''}.` });
+    const tag = priceTag(pairPriceState(await priceBook(), from, to));
+    res.json({ ok: true, text: `You get about ${units(to, qt.toUnits)}${qt.feeUnits ? `, after a ${units(from, qt.feeUnits)} fee` : ''}.${tag ? ` Priced with a ${tag === 'out of date' ? 'price that is out of date' : tag}.` : ''}` });
   } catch (e: any) {
     res.json({ ok: false, text: e instanceof AppError ? e.message : 'Could not price that right now.' });
   }
 });
+
+function reviewPriceNote(book: PriceBook, from: Asset, to: Asset): string {
+  const state = pairPriceState(book, from, to);
+  const a = to === 'TRY' || to === 'USD' ? from : to;
+  if (state === 'reference') return 'Reference price, not live: the price feed has not answered yet.';
+  // The rate is as old as the older of its two prices.
+  const older = [from, to].filter((x) => x !== 'USD').map((x) => book[x]).sort((p, q) => +new Date(p.fetchedAt) - +new Date(q.fetchedAt))[0] ?? book[a];
+  if (state === 'stale') return `Price out of date: last updated ${ago(older.fetchedAt)} from ${older.source}.`;
+  return `Live price from ${book[a].source}, ${ago(older.fetchedAt)}.`;
+}
 
 appRouter.post('/move/review', async (req, res) => {
   let m;
@@ -290,7 +315,7 @@ appRouter.post('/move/review', async (req, res) => {
     <div class="r-row"><span>Rate</span><span class="fig">1 ${ASSETS[m.from].unit} = ${num(qt.rate, m.to === 'XAU' ? 6 : 4)} ${ASSETS[m.to].unit}</span></div>
     <div class="r-row total"><span>You get</span><span class="fig">${units(m.to, qt.toUnits)}</span></div>
   </section>
-  <p class="hint">Priced from ${book[m.to === 'TRY' ? m.from : m.to].source}, ${ago(book.XAU.fetchedAt)}. The final amount uses the price at the moment you confirm.</p>
+  <p class="hint">${reviewPriceNote(book, m.from, m.to)} The final amount uses the price at the moment you confirm.</p>
   <form method="post" action="/app/move" class="form narrow">
     ${csrf(req)}
     <input type="hidden" name="from" value="${m.from}"><input type="hidden" name="to" value="${m.to}"><input type="hidden" name="amount" value="${String(m.amount)}">
@@ -679,7 +704,7 @@ appRouter.get('/welcome', async (req, res) => {
     </form>`;
   } else {
     inner = html`<h1>Add some test money</h1>
-    <p class="lede">This is a sandbox, so you fund it with pretend lira. Everything you buy uses real, live prices.</p>
+    <p class="lede">This is a sandbox, so you fund it with pretend lira. Prices come from market feeds, and the app tells you when one is out of date.</p>
     <form method="post" action="/app/welcome/fund" class="form narrow">
       ${csrf(req)}
       ${field('Lira to add', html`<input name="amount" inputmode="decimal" value="5000" class="amount">`)}
