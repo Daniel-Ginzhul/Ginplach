@@ -219,6 +219,31 @@ test('Fix 6: the API marks each fallback price as not live, and quotes say so to
   assert.equal(q.price_status, 'reference');
 });
 
+// Fix 7a: selling the whole gold balance leaves no gold behind, whether the bank sends the exact
+// 8-decimal balance over the API or a customer types the 4-decimal balance the app shows.
+test('E-H3b: selling the gold balance shown in the app (4 decimals) sells all of it', async () => {
+  const { Client } = require('pg');
+  const db = new Client({ connectionString: process.env.DATABASE_URL });
+  await db.connect();
+  try {
+    const u = await signup();
+    let w = await u.post('/app/welcome/asset', { asset: 'XAU' }, '/app/welcome');
+    w = await u.post('/app/welcome/rule', { asset: 'XAU', round_to: '500', multiplier: '1', weekly: '' }, w.location);
+    await u.post('/app/welcome/fund', { amount: '1000' }, '/app/welcome?step=3');
+    await u.post('/app/move', { from: 'TRY', to: 'XAU', amount: '100' }, '/app/move');
+    const uid = (await db.query('SELECT id FROM users WHERE email=$1', [u.email])).rows[0].id;
+    const gold = async () => Number((await db.query(`SELECT COALESCE(SUM(units),0) AS g FROM ledger_entries WHERE user_id=$1 AND asset='XAU'`, [uid])).rows[0].g);
+    const before = await gold();
+    assert.ok(before > 0, 'the customer should hold some gold first');
+    const shown = before.toFixed(4).replace('.', ','); // what the gold wallet shows, typed Turkish style
+    const r = await u.post('/app/move', { from: 'XAU', to: 'TRY', amount: shown }, '/app/move');
+    assert.match(flashOf((await u.follow(r)).text), /Moved/, `selling ${shown} g did not go through`);
+    assert.equal(await gold(), 0, `gold left over after selling ${shown} g of ${before} g`);
+  } finally {
+    await db.end();
+  }
+});
+
 // Fix 6b: no trade runs on an out-of-date price. Keep this test last in the file: it makes the gold
 // price out of date in the database for a moment, then puts it back.
 test('Fix 6b: conversions and automatic saves wait while the gold price is out of date', async () => {

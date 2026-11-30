@@ -11,6 +11,9 @@ import { sweepQuietly } from './savings';
 
 export type Balances = Record<Asset, number>;
 
+/** Decimal places the ledger keeps for each asset. */
+export const LEDGER_DECIMALS: Record<Asset, number> = { TRY: 2, USD: 2, XAU: 8, USDC: 8, BENJI: 8 };
+
 export const SANDBOX_DEPOSIT_LIMIT: Record<'TRY' | 'USD', number> = { TRY: 250_000, USD: 10_000 };
 
 export async function balances(userId: string, db: Db = pool): Promise<Balances> {
@@ -93,13 +96,18 @@ export async function previewConversion(userId: string, from: Asset, to: Asset, 
 
 export async function convert(userId: string, from: Asset, to: Asset, unitsIn: number, actor: Actor, opType: 'conversion' | 'auto_save' = 'conversion', client?: PoolClient) {
   if (from === to) throw badRequest('Pick two different wallets', 'invalid_asset');
-  const units = positive(unitsIn, ASSETS[from].decimals);
+  // Amounts are kept to the ledger's precision: whole kuruş and cents for cash, 8 decimals otherwise.
+  // Rounding to the 4 decimals the app shows for gold used to leave dust behind on a full sell.
+  let units = positive(unitsIn, LEDGER_DECIMALS[from]);
   const run = async (c: PoolClient) => {
     const u = await lockUser(c, userId);
     const t = (await c.query('SELECT spread_bps, assets_enabled FROM tenants WHERE id=$1', [u.tenant_id])).rows[0];
     if (from !== 'TRY' && !t.assets_enabled.includes(from)) throw badRequest(`${ASSETS[from].name} is not offered`, 'asset_disabled');
     if (to !== 'TRY' && !t.assets_enabled.includes(to)) throw badRequest(`${ASSETS[to].name} is not offered`, 'asset_disabled');
     const b = await balances(userId, c);
+    // An amount within display rounding of the whole balance (0.0182 g typed for 0.01820468 g held)
+    // means "all of it": sell the exact balance, so nothing too small to see or move is left behind.
+    if (b[from] > 0 && Math.abs(b[from] - units) < 0.5 / 10 ** ASSETS[from].decimals) units = b[from];
     if (b[from] + 1e-9 < units) throw badRequest(`Not enough ${ASSETS[from].short.toLowerCase()} for that`, 'insufficient_funds');
     const book = await priceBook(c);
     const blocked = tradeBlock(book, from, to);
