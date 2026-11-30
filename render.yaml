@@ -25,6 +25,8 @@ services:
         value: live
       - key: PRICE_REFRESH_SECONDS
         value: "300"
+      - key: TRUST_PROXY
+        value: "1"             # Render puts one proxy in front of the app
       - key: DATA_REGION
         value: eu-central (Frankfurt)
 

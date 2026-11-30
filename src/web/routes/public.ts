@@ -12,6 +12,8 @@ import { brandMark, layout } from '../views/layout';
 export const publicRouter = Router();
 
 const loginLimiter = new RateLimiter(10, 15 * 60_000);
+// Also per account, whatever address the attempts come from, so changing IP doesn't buy more guesses.
+const accountLoginLimiter = new RateLimiter(10, 15 * 60_000);
 const signupLimiter = new RateLimiter(config.signupsPerHourPerIp, 60 * 60_000);
 
 function safeNext(v: unknown): string {
@@ -113,8 +115,10 @@ publicRouter.get('/login', (req, res) => {
 });
 
 publicRouter.post('/login', async (req, res) => {
-  const key = `${req.ip}|${String(req.body.email || '').toLowerCase()}`;
-  if (!loginLimiter.take(key)) return flashRedirect(req, res, '/login', 'error', 'Too many attempts. Wait 15 minutes and try again.');
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const byIp = loginLimiter.take(`${req.ip}|${email}`);
+  const byAccount = accountLoginLimiter.take(`${req.tenant.id}|${email}`);
+  if (!byIp || !byAccount) return flashRedirect(req, res, '/login', 'error', 'Too many attempts. Wait 15 minutes and try again.');
   const user = await verifyLogin(req.tenant.id, req.body.email, req.body.password);
   if (!user) return flashRedirect(req, res, '/login', 'error', 'That email and password don’t match.');
   await startSession(req, res, user.id);

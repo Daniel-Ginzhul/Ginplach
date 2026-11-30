@@ -23,7 +23,8 @@ export interface User {
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 // A real bcrypt hash used to keep login timing the same whether or not the email exists.
-const DUMMY_HASH = bcrypt.hashSync('timing-equaliser', 10);
+// Same cost (12) as real password hashes, or a missing account would answer faster.
+const DUMMY_HASH = bcrypt.hashSync('timing-equaliser', 12);
 
 export function cleanEmail(v: unknown): string {
   const e = String(v || '').trim().toLowerCase();
