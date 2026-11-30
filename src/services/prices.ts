@@ -1,6 +1,6 @@
 import { config } from '../config';
 import { Db, pool, q } from '../db/pool';
-import { Asset } from '../lib/assets';
+import { Asset, LEDGER_DECIMALS } from '../lib/assets';
 
 export interface Price {
   asset: Asset;
@@ -169,14 +169,31 @@ export interface Quote {
   spreadBps: number;
 }
 
-export function quote(book: PriceBook, from: Asset, to: Asset, fromUnits: number, spreadBps: number): Quote {
+/**
+ * Every amount comes out in whole smallest units of its wallet (kuruş, cents, 0.00000001 g).
+ * The fee rounds up and the amount received rounds down, so rounding never pays out more than was
+ * debited. (Where that remainder is booked is a separate open item: there is no fee account yet.)
+ */
+export function quote(book: PriceBook, from: Asset, to: Asset, fromUnitsIn: number, spreadBps: number): Quote {
   const rate = book[from].usd / book[to].usd;
-  const feeUnits = round8((fromUnits * spreadBps) / 10_000);
-  const toUnits = round8((fromUnits - feeUnits) * rate);
-  return { from, to, fromUnits: round8(fromUnits), feeUnits, toUnits, rate, spreadBps };
+  const fromUnits = roundTo(fromUnitsIn, LEDGER_DECIMALS[from]);
+  const feeUnits = ceilTo((fromUnits * spreadBps) / 10_000, LEDGER_DECIMALS[from]);
+  const toUnits = floorTo((fromUnits - feeUnits) * rate, LEDGER_DECIMALS[to]);
+  return { from, to, fromUnits, feeUnits, toUnits, rate, spreadBps };
 }
 
 export const round8 = (n: number) => Math.round(n * 1e8) / 1e8;
+
+// Scales to whole units, treating a value within floating-point error of a whole unit as exact,
+// so that 1234.57 stored as 1234.5699999999 does not round down to 1234.56.
+function scaled(n: number, dp: number): number {
+  const s = n * 10 ** dp;
+  const r = Math.round(s);
+  return Math.abs(s - r) <= 1e-9 * Math.max(1, Math.abs(s)) ? r : s;
+}
+const roundTo = (n: number, dp: number) => Math.round(scaled(n, dp)) / 10 ** dp;
+const ceilTo = (n: number, dp: number) => Math.ceil(scaled(n, dp)) / 10 ** dp;
+const floorTo = (n: number, dp: number) => Math.floor(scaled(n, dp)) / 10 ** dp;
 
 export function snapshot(book: PriceBook) {
   return {

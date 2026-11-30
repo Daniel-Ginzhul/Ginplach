@@ -24,3 +24,6 @@ export const ALL_ASSETS: Asset[] = ['TRY', 'USD', 'XAU', 'USDC', 'BENJI'];
 export const SAVE_ASSETS: SaveAsset[] = ['XAU', 'USD', 'USDC', 'BENJI'];
 export const isAsset = (v: unknown): v is Asset => typeof v === 'string' && (ALL_ASSETS as string[]).includes(v);
 export const isSaveAsset = (v: unknown): v is SaveAsset => typeof v === 'string' && (SAVE_ASSETS as string[]).includes(v);
+
+/** Decimal places the ledger keeps for each asset: whole kuruş and cents for cash, 8 otherwise. */
+export const LEDGER_DECIMALS: Record<Asset, number> = { TRY: 2, USD: 2, XAU: 8, USDC: 8, BENJI: 8 };

@@ -78,8 +78,22 @@ test('quotes: fee plus amount received equals the amount debited, in value', () 
     assert.ok(q.feeUnits > 0, 'spread is charged');
     const debitedUsd = q.fromUnits * b[from].usd;
     const parts = q.feeUnits * b[from].usd + q.toUnits * b[to].usd;
-    assert.ok(Math.abs(debitedUsd - parts) < 1e-6, `${from}->${to}: ${debitedUsd} vs ${parts}`);
+    // The amount received is rounded down to the smallest unit the wallet holds (kuruş, cents,
+    // 0.00000001 g), so the customer never gets more than was debited, and loses less than one
+    // of those units to rounding.
+    const oneUnitUsd = 10 ** -(to === 'TRY' || to === 'USD' ? 2 : 8) * b[to].usd;
+    assert.ok(parts <= debitedUsd + 1e-9, `${from}->${to}: paid out ${parts} for ${debitedUsd}`);
+    assert.ok(debitedUsd - parts < oneUnitUsd + 1e-9, `${from}->${to}: ${debitedUsd} vs ${parts}`);
   }
+});
+
+test('quotes: the fee rounds up and the amount received rounds down, to whole smallest units', () => {
+  const q = quote(book(), 'TRY', 'XAU', 333.33, 50); // fee 1.66665 lira
+  assert.equal(q.feeUnits, 1.67);
+  const g = quote(book(), 'XAU', 'TRY', 0.0123, 50); // fee 0.0000615 g
+  assert.equal(g.feeUnits, 0.0000615);
+  assert.ok(g.toUnits * 100 === Math.round(g.toUnits * 100));
+  assert.ok(g.toUnits <= (g.fromUnits - g.feeUnits) * g.rate, 'rounded up the amount received');
 });
 
 test('quotes: lira results come out in whole kuruş', () => {

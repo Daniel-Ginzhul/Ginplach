@@ -53,7 +53,7 @@ A customer links their card purchases, picks what to save into (gold, US dollars
 
 Price sources: gold-api.com (gold), open.er-api.com with frankfurter.app as fallback (USD/TRY), CoinGecko (USDC). If a source is down the app falls back to the last stored price, then to a reference price. A price older than three refresh cycles is labelled "out of date" and a fallback is labelled "reference price, not live", on screen and in the API (`status`, `live`, `price_status`, `prices_live`). Conversions and automatic saves are refused while a price they use is out of date (API error `prices_not_live`, HTTP 409); pending saves wait for the next sweep. The fallback price only trades when the server runs with `PRICE_MODE=reference`.
 
-The bank's spread (set in Settings, in basis points) is charged on every conversion and shown on the receipt.
+The bank's spread (set in Settings, in basis points) is charged on every conversion and shown on the receipt. Every amount is kept in whole smallest units (kuruş, cents, 0.00000001 g of gold or token): the fee rounds up and the amount received rounds down.
 
 ## Run it locally
 

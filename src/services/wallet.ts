@@ -1,6 +1,6 @@
 import { PoolClient } from 'pg';
 import { Db, pool, q, tx } from '../db/pool';
-import { ALL_ASSETS, Asset, ASSETS } from '../lib/assets';
+import { ALL_ASSETS, Asset, ASSETS, LEDGER_DECIMALS } from '../lib/assets';
 import { badRequest, conflict } from '../lib/errors';
 import { uuid } from '../lib/security';
 import { audit, Actor } from './audit';
@@ -10,9 +10,6 @@ import { checkGoals } from './goals';
 import { sweepQuietly } from './savings';
 
 export type Balances = Record<Asset, number>;
-
-/** Decimal places the ledger keeps for each asset. */
-export const LEDGER_DECIMALS: Record<Asset, number> = { TRY: 2, USD: 2, XAU: 8, USDC: 8, BENJI: 8 };
 
 export const SANDBOX_DEPOSIT_LIMIT: Record<'TRY' | 'USD', number> = { TRY: 250_000, USD: 10_000 };
 
