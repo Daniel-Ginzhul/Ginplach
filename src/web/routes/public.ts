@@ -3,7 +3,7 @@ import { config } from '../../config';
 import { AppError, notFound } from '../../lib/errors';
 import { html } from '../../lib/html';
 import { RateLimiter } from '../../lib/security';
-import { tenantBySlug } from '../../services/tenants';
+import { getTenant, tenantBySlug } from '../../services/tenants';
 import { resetLookup, signUp, useReset, verifyLogin } from '../../services/users';
 import { chooseBank, endSession, flashRedirect, startSession } from '../session';
 import { csrf, field } from '../views/components';
@@ -12,6 +12,8 @@ import { brandMark, layout } from '../views/layout';
 export const publicRouter = Router();
 
 const loginLimiter = new RateLimiter(10, 15 * 60_000);
+// Also per account, whatever address the attempts come from, so changing IP doesn't buy more guesses.
+const accountLoginLimiter = new RateLimiter(10, 15 * 60_000);
 const signupLimiter = new RateLimiter(config.signupsPerHourPerIp, 60 * 60_000);
 
 function safeNext(v: unknown): string {
@@ -27,7 +29,7 @@ publicRouter.get('/', (req, res) => {
     <div class="landing-copy">
       <p class="eyebrow">${t.name}</p>
       <h1 class="display">Every purchase leaves a little gold behind.</h1>
-      <p class="lede">Round up your card spending and put the change into gold, dollars, USDC or a US Treasury fund. It happens on its own, at live prices, so your savings stop melting with the lira.</p>
+      <p class="lede">Round up your card spending and put the change into gold, dollars, USDC or a US Treasury fund. It happens on its own, at market prices, so your savings stop melting with the lira.</p>
       <div class="actions"><a class="btn" href="/signup">Create account</a><a class="btn ghost" href="/login">Log in</a></div>
       ${req.query.deleted ? html`<p class="hint">Your account was deleted.</p>` : ''}
     </div>
@@ -51,7 +53,7 @@ publicRouter.get('/', (req, res) => {
         <div class="actions"><a class="btn ghost" href="/docs">API reference</a><a class="link" href="/console">Partner console</a></div>
       </section>`
     : ''}
-  <footer class="foot"><span>${t.name}${t.is_platform ? '' : html` · powered by Ginplach`}</span><span>Sandbox: test money only. Prices are live.</span>${t.support_email ? html`<a href="mailto:${t.support_email}">${t.support_email}</a>` : ''}</footer>`;
+  <footer class="foot"><span>${t.name}${t.is_platform ? '' : html` · powered by Ginplach`}</span><span>Sandbox: test money only.</span>${t.support_email ? html`<a href="mailto:${t.support_email}">${t.support_email}</a>` : ''}</footer>`;
   res.send(layout(req, { title: 'Save in gold', body, wide: true }));
 });
 
@@ -113,8 +115,10 @@ publicRouter.get('/login', (req, res) => {
 });
 
 publicRouter.post('/login', async (req, res) => {
-  const key = `${req.ip}|${String(req.body.email || '').toLowerCase()}`;
-  if (!loginLimiter.take(key)) return flashRedirect(req, res, '/login', 'error', 'Too many attempts. Wait 15 minutes and try again.');
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const byIp = loginLimiter.take(`${req.ip}|${email}`);
+  const byAccount = accountLoginLimiter.take(`${req.tenant.id}|${email}`);
+  if (!byIp || !byAccount) return flashRedirect(req, res, '/login', 'error', 'Too many attempts. Wait 15 minutes and try again.');
   const user = await verifyLogin(req.tenant.id, req.body.email, req.body.password);
   if (!user) return flashRedirect(req, res, '/login', 'error', 'That email and password don’t match.');
   await startSession(req, res, user.id);
@@ -162,6 +166,9 @@ publicRouter.post('/reset/:token', async (req, res) => {
   try {
     const u = await useReset(String(req.params.token), req.body.password, req.body.full_name);
     await startSession(req, res, u.id);
+    // Later visits and logins should open in this person's bank.
+    const t = await getTenant(u.tenant_id);
+    if (t) chooseBank(res, t.slug);
     res.redirect(303, u.role === 'partner_admin' ? '/console' : '/app');
   } catch (e) {
     if (e instanceof AppError && e.status < 500) return flashRedirect(req, res, `/reset/${String(req.params.token)}`, 'error', e.message);
@@ -173,8 +180,12 @@ publicRouter.post('/reset/:token', async (req, res) => {
 publicRouter.get('/b/:slug', async (req, res) => {
   const t = await tenantBySlug(String(req.params.slug));
   if (!t || t.status !== 'active') throw notFound('No bank with that name');
-  if (req.user && req.user.tenant_id !== t.id) await endSession(req, res);
   chooseBank(res, t.slug);
+  // A plain link must never sign anyone out (any page could embed it). Someone signed in with
+  // another bank stays signed in and is told how to switch.
+  if (req.user && req.user.tenant_id !== t.id) {
+    return flashRedirect(req, res, req.user.role === 'partner_admin' ? '/console' : '/app', 'error', `You're signed in with ${req.tenant.name}. Sign out first to open ${t.name}.`);
+  }
   res.redirect(303, '/');
 });
 

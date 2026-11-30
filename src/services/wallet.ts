@@ -1,13 +1,13 @@
 import { PoolClient } from 'pg';
 import { Db, pool, q, tx } from '../db/pool';
-import { ALL_ASSETS, Asset, ASSETS } from '../lib/assets';
-import { badRequest } from '../lib/errors';
+import { ALL_ASSETS, Asset, ASSETS, LEDGER_DECIMALS } from '../lib/assets';
+import { badRequest, conflict } from '../lib/errors';
 import { uuid } from '../lib/security';
 import { audit, Actor } from './audit';
-import { priceBook, quote, Quote, snapshot } from './prices';
+import { priceBook, quote, Quote, snapshot, tradeBlock } from './prices';
 import { emit } from './webhooks';
 import { checkGoals } from './goals';
-import { sweepUser } from './savings';
+import { sweepQuietly } from './savings';
 
 export type Balances = Record<Asset, number>;
 
@@ -93,15 +93,22 @@ export async function previewConversion(userId: string, from: Asset, to: Asset, 
 
 export async function convert(userId: string, from: Asset, to: Asset, unitsIn: number, actor: Actor, opType: 'conversion' | 'auto_save' = 'conversion', client?: PoolClient) {
   if (from === to) throw badRequest('Pick two different wallets', 'invalid_asset');
-  const units = positive(unitsIn, ASSETS[from].decimals);
+  // Amounts are kept to the ledger's precision: whole kuruş and cents for cash, 8 decimals otherwise.
+  // Rounding to the 4 decimals the app shows for gold used to leave dust behind on a full sell.
+  let units = positive(unitsIn, LEDGER_DECIMALS[from]);
   const run = async (c: PoolClient) => {
     const u = await lockUser(c, userId);
     const t = (await c.query('SELECT spread_bps, assets_enabled FROM tenants WHERE id=$1', [u.tenant_id])).rows[0];
     if (from !== 'TRY' && !t.assets_enabled.includes(from)) throw badRequest(`${ASSETS[from].name} is not offered`, 'asset_disabled');
     if (to !== 'TRY' && !t.assets_enabled.includes(to)) throw badRequest(`${ASSETS[to].name} is not offered`, 'asset_disabled');
     const b = await balances(userId, c);
+    // An amount within display rounding of the whole balance (0.0182 g typed for 0.01820468 g held)
+    // means "all of it": sell the exact balance, so nothing too small to see or move is left behind.
+    if (b[from] > 0 && Math.abs(b[from] - units) < 0.5 / 10 ** ASSETS[from].decimals) units = b[from];
     if (b[from] + 1e-9 < units) throw badRequest(`Not enough ${ASSETS[from].short.toLowerCase()} for that`, 'insufficient_funds');
     const book = await priceBook(c);
+    const blocked = tradeBlock(book, from, to);
+    if (blocked) throw conflict(blocked, 'prices_not_live');
     const qt = quote(book, from, to, units, t.spread_bps);
     if (qt.toUnits <= 0) throw badRequest('Amount is too small to convert', 'invalid_amount');
     const id = await insertOperation(c, {
@@ -119,5 +126,5 @@ export async function convert(userId: string, from: Asset, to: Asset, unitsIn: n
 
 // savings imports wallet too; the cycle is safe because both are only used inside functions.
 async function sweepAfterDeposit(userId: string) {
-  await sweepUser(userId);
+  await sweepQuietly(userId);
 }

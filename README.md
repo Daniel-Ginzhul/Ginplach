@@ -51,9 +51,9 @@ A customer links their card purchases, picks what to save into (gold, US dollars
 | USDC | Circle's dollar stablecoin, issued natively on Stellar | Live price |
 | BENJI | Franklin OnChain U.S. Government Money Fund, which holds US Treasuries and keeps its records on Stellar | Fixed at its $1.00 target NAV. Daily dividends are not simulated. |
 
-Price sources: gold-api.com (gold), open.er-api.com with frankfurter.app as fallback (USD/TRY), CoinGecko (USDC). If a source is down the app falls back to the last stored price, then to a reference price, and says so on screen.
+Price sources: gold-api.com (gold), open.er-api.com with frankfurter.app as fallback (USD/TRY), CoinGecko (USDC). If a source is down the app falls back to the last stored price, then to a reference price. A price older than three refresh cycles is labelled "out of date" and a fallback is labelled "reference price, not live", on screen and in the API (`status`, `live`, `price_status`, `prices_live`). Conversions and automatic saves are refused while a price they use is out of date (API error `prices_not_live`, HTTP 409); pending saves wait for the next sweep. The fallback price only trades when the server runs with `PRICE_MODE=reference`.
 
-The bank's spread (set in Settings, in basis points) is charged on every conversion and shown on the receipt.
+The bank's spread (set in Settings, in basis points) is charged on every conversion and shown on the receipt. Every amount is kept in whole smallest units (kuruş, cents, 0.00000001 g of gold or token): the fee rounds up and the amount received rounds down.
 
 ## Run it locally
 
@@ -72,13 +72,15 @@ Or with Docker:
 ADMIN_EMAIL=you@example.com docker compose up --build
 ```
 
-Migrations run on start. The first time, sign up with the address in `ADMIN_EMAIL`: that account becomes the operator and gets the console.
+Share, setup and reset links are built from `APP_URL`, which defaults to `http://localhost:3000`. Those links only open on the same Mac. To open them from a phone or another computer, start with an address that device can reach, for example `APP_URL=http://192.168.1.20:3000 ADMIN_EMAIL=you@example.com docker compose up --build` (your Mac's address on the Wi-Fi), or a tunnel URL.
+
+Migrations run on start. On the first start the server prints a one-time operator setup link in its log (`Operator setup link for <ADMIN_EMAIL> ...`, valid 7 days). Open it to set the operator password; that account gets the console. Public sign-up never makes anyone the operator. If the link expires, restart the app to print a new one.
 
 ## Launch on Render
 
 1. On Render, choose **New → Blueprint** and point it at this repository. It reads `render.yaml` and creates the web service and a Postgres database, both in Frankfurt.
-2. When asked, set `ADMIN_EMAIL` to the email you'll sign up with. `SESSION_SECRET` is generated for you.
-3. Wait for the first deploy, open the URL Render gives you, and sign up with that email. You're the operator.
+2. When asked, set `ADMIN_EMAIL` to your own email. `SESSION_SECRET` is generated for you.
+3. Wait for the first deploy, open the service's log on Render, and open the operator setup link it printed. Set a password there. You're the operator.
 4. Go to **Console → Banks** and create a bank. You get a seven-day setup link for that bank's admin.
 5. Customers of that bank sign up at `https://<your-app>/b/<bank-slug>`, or at the bank's own domain once it's set in Brand and pointed at Render.
 
@@ -114,7 +116,11 @@ curl -X POST https://<your-app>/api/v1/customers/cust-1001/transactions \
   -d '{"transactions":[{"id":"tx-1","amount":"87.40","merchant":"Migros","occurred_at":"2026-11-20T10:15:00Z"}]}'
 ```
 
-A customer created over the API can later sign up in the app with the same email and their account is already there.
+A customer created over the API gets into the app through a one-time activation link: `POST /api/v1/customers/{external_id}/activation-link` returns a `url` valid for 7 days that you send to the customer. Public sign-up with that email is refused, so nobody can claim a provisioned account just by knowing the email.
+
+Amounts are plain decimal strings with a dot, like `"1234.56"`. Turkish-style `"1.234,56"` is rejected with a 400.
+
+Send an `Idempotency-Key` header on POST, PATCH and DELETE. A retry with the same key and body gets the first answer back (with `Idempotent-Replayed: true`) instead of moving money twice; the same key with a different body gets a 422. Keys are kept for 7 days.
 
 Full reference with request and response bodies: `/docs`.
 
@@ -183,9 +189,20 @@ Dockerfile, docker-compose.yml
 
 ## Tests
 
-The tests drive a running server through the real pages and API: sign-up, onboarding, deposits, conversions, rules, CSV import, goals, export, auth failures, bank creation, branding, API keys, API flows and signed webhooks. They create real accounts, so point them at a throwaway database.
+One command runs everything: unit tests on the money math and parsers (`test/unit.test.js`), end-to-end flows through the real pages and API (`test/flows.test.js`), and security and money-safety checks (`test/security.test.js`). The runner builds the app, starts it on a spare port against a throwaway database (wiped first), runs the tests and stops the app.
+
+With only Docker installed:
 
 ```bash
-SIGNUPS_PER_HOUR_PER_IP=1000 npm start &      # with ADMIN_EMAIL=operator@example.com
-BASE_URL=http://localhost:3000 OPERATOR_EMAIL=operator@example.com npm test
+docker compose -f docker-compose.test.yml run --rm tests
 ```
+
+With Node and a local Postgres:
+
+```bash
+TEST_DATABASE_URL=postgres://ginplach:ginplach@localhost:5432/ginplach_test npm run test:all
+```
+
+The database name must contain "test", because it is wiped. Never point the tests at a deployed server: they sign up an operator with a fixed test password.
+
+`test/security.test.js` states the safe behaviour for each finding of the November 2026 review, so its failures are the open fixes.

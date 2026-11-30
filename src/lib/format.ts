@@ -50,6 +50,11 @@ export function parseLiraToKurus(input: unknown): number | null {
   return Math.round(n * 100);
 }
 
+/**
+ * Reads an amount typed by a person, in Turkish or English style: "1.234,56", "1,234.56", "47,30".
+ * A dot followed by groups of exactly three digits and no comma ("5.000", "1.250.000") is the Turkish
+ * thousands separator, so "5.000" is five thousand. For machine input use parseApiAmount.
+ */
 export function parseAmount(input: unknown): number | null {
   if (typeof input === 'number') return Number.isFinite(input) ? input : null;
   if (typeof input !== 'string') return null;
@@ -58,8 +63,16 @@ export function parseAmount(input: unknown): number | null {
   const lastComma = s.lastIndexOf(',');
   const lastDot = s.lastIndexOf('.');
   if (lastComma > lastDot) s = s.replace(/\./g, '').replace(',', '.');
+  else if (lastComma < 0 && /^-?[1-9]\d{0,2}(\.\d{3})+$/.test(s)) s = s.replace(/\./g, '');
   else s = s.replace(/,/g, '');
   if (!/^-?\d+(\.\d+)?$/.test(s)) return null;
   const n = Number(s);
   return Number.isFinite(n) ? n : null;
+}
+
+/** Amounts in the partner API: a JSON number or a plain decimal string with a dot, like "1234.56". */
+export function parseApiAmount(input: unknown): number | null {
+  if (typeof input === 'number') return Number.isFinite(input) ? input : null;
+  if (typeof input !== 'string' || !/^-?\d{1,15}(\.\d{1,8})?$/.test(input.trim())) return null;
+  return Number(input.trim());
 }

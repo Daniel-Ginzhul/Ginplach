@@ -80,7 +80,7 @@ export function layout(req: Request, opts: { title: string; body: SafeHtml; nav?
 <script src="/static/js/app.js?v=${ASSET_VERSION}" defer></script>
 </head>
 <body class="nav-${nav}">
-<div class="sandbox" role="note">Sandbox. Balances use test money, prices are live.</div>
+<div class="sandbox" role="note">Sandbox. Balances use test money.</div>
 ${header}
 <main class="${opts.wide ? 'wide' : ''}">
 ${flash ? html`<div class="flash ${flash.kind}" role="${flash.kind === 'error' ? 'alert' : 'status'}"><p>${flash.text}</p>${flash.secret ? html`<div class="secret"><code id="secret">${flash.secret}</code><button type="button" class="link" data-copy="#secret">Copy</button></div><p class="hint">This is shown once. Store it somewhere safe now.</p>` : ''}</div>` : ''}

@@ -5,6 +5,7 @@ import { badRequest, notFound } from '../lib/errors';
 import { uuid } from '../lib/security';
 import { audit, Actor } from './audit';
 import { balances, convert } from './wallet';
+import { priceBook, tradeBlock } from './prices';
 import { emit } from './webhooks';
 
 export interface Rule {
@@ -68,28 +69,32 @@ function cleanRule(input: RuleInput, existing?: Rule) {
   if (kind !== 'roundup' && kind !== 'recurring') throw badRequest('Choose round-ups or a scheduled amount', 'invalid_kind');
   const asset = input.asset ?? existing?.asset;
   if (!isSaveAsset(asset)) throw badRequest('Choose where the money goes', 'invalid_asset');
-  const int = (v: unknown) => (v === undefined || v === null || v === '' ? null : Math.round(Number(v)));
+  const int = (v: unknown) => {
+    if (v === undefined || v === null || v === '') return null;
+    if (typeof v === 'string' && v.trim()) return Number(v);
+    return typeof v === 'number' ? v : NaN;
+  };
   if (kind === 'roundup') {
     const roundTo = int(input.round_to_kurus) ?? existing?.round_to_kurus ?? 500;
     if (!ROUND_TO_OPTIONS.includes(roundTo)) throw badRequest('Round to ₺1, ₺5, ₺10 or ₺50', 'invalid_round_to');
     const mult = int(input.multiplier) ?? existing?.multiplier ?? 1;
     if (!MULTIPLIERS.includes(mult)) throw badRequest('Multiplier must be 1x, 2x, 3x, 5x or 10x', 'invalid_multiplier');
     const cap = input.monthly_cap_kurus === undefined ? existing?.monthly_cap_kurus ?? null : int(input.monthly_cap_kurus);
-    if (cap !== null && (cap < 100 || cap > 10_000_000)) throw badRequest('Monthly limit must be between ₺1 and ₺100.000', 'invalid_cap');
+    if (cap !== null && (!Number.isSafeInteger(cap) || cap < 100 || cap > 10_000_000)) throw badRequest('Monthly limit must be between ₺1 and ₺100.000', 'invalid_cap');
     return { kind, asset, round_to_kurus: roundTo, multiplier: mult, monthly_cap_kurus: cap, amount_kurus: null, frequency: null, day_of_week: null, day_of_month: null };
   }
   const amount = int(input.amount_kurus) ?? existing?.amount_kurus ?? null;
-  if (amount === null || amount < 1000 || amount > 10_000_000) throw badRequest('Scheduled amount must be between ₺10 and ₺100.000', 'invalid_amount');
+  if (amount === null || !Number.isSafeInteger(amount) || amount < 1000 || amount > 10_000_000) throw badRequest('Scheduled amount must be between ₺10 and ₺100.000', 'invalid_amount');
   const freq = (input.frequency ?? existing?.frequency) as 'weekly' | 'monthly';
   if (freq !== 'weekly' && freq !== 'monthly') throw badRequest('Choose weekly or monthly', 'invalid_frequency');
   let dow: number | null = null;
   let dom: number | null = null;
   if (freq === 'weekly') {
     dow = int(input.day_of_week) ?? existing?.day_of_week ?? 1;
-    if (dow < 0 || dow > 6) throw badRequest('Pick a day of the week', 'invalid_day');
+    if (!Number.isSafeInteger(dow) || dow < 0 || dow > 6) throw badRequest('Pick a day of the week', 'invalid_day');
   } else {
     dom = int(input.day_of_month) ?? existing?.day_of_month ?? 1;
-    if (dom < 1 || dom > 28) throw badRequest('Pick a day between 1 and 28', 'invalid_day');
+    if (!Number.isSafeInteger(dom) || dom < 1 || dom > 28) throw badRequest('Pick a day between 1 and 28', 'invalid_day');
   }
   return { kind, asset, round_to_kurus: null, multiplier: 1, monthly_cap_kurus: null, amount_kurus: amount, frequency: freq, day_of_week: dow, day_of_month: dom };
 }
@@ -98,9 +103,9 @@ export async function listRules(userId: string, db: Db = pool): Promise<Rule[]> 
   return q<Rule>(`SELECT * FROM savings_rules WHERE user_id=$1 ORDER BY status, created_at`, [userId], db);
 }
 
-export async function getRule(userId: string, id: string, db: Db = pool): Promise<Rule> {
+export async function getRule(userId: string, id: string, db: Db = pool, forUpdate = false): Promise<Rule> {
   if (!/^[0-9a-f-]{36}$/i.test(id)) throw notFound('Rule not found');
-  const r = await q<Rule>(`SELECT * FROM savings_rules WHERE id=$1 AND user_id=$2`, [id, userId], db);
+  const r = await q<Rule>(`SELECT * FROM savings_rules WHERE id=$1 AND user_id=$2${forUpdate ? ' FOR UPDATE' : ''}`, [id, userId], db);
   if (!r[0]) throw notFound('Rule not found');
   return r[0];
 }
@@ -158,9 +163,11 @@ export async function createRule(userId: string, input: RuleInput, actor: Actor)
 
 export async function updateRule(userId: string, id: string, input: RuleInput & { status?: unknown }, actor: Actor): Promise<Rule> {
   const rule = await tx(async (c) => {
-    const existing = await getRule(userId, id, c);
+    const existing = await getRule(userId, id, c, true);
     const t = await tenantOf(userId, c);
     const v = cleanRule({ ...input, kind: existing.kind }, existing);
+    if (v.asset !== existing.asset && !t.assets_enabled.includes(v.asset)) throw badRequest('That destination is not offered', 'asset_disabled');
+    if (v.asset !== existing.asset && !t.assets_enabled.includes(v.asset)) throw badRequest('That destination is not offered', 'asset_disabled');
     const status = input.status === undefined ? existing.status : input.status;
     if (status !== 'active' && status !== 'paused') throw badRequest('Status must be active or paused', 'invalid_status');
     let next = existing.next_run_at;
@@ -186,18 +193,20 @@ export async function updateRule(userId: string, id: string, input: RuleInput & 
 
 /** Skips the next scheduled run of a recurring rule. */
 export async function skipNext(userId: string, id: string, actor: Actor): Promise<Rule> {
-  const r = await getRule(userId, id);
-  if (r.kind !== 'recurring' || !r.next_run_at) throw badRequest('Only scheduled saves can be skipped');
-  const next = nextRun(r.frequency!, r.day_of_week, r.day_of_month, new Date(r.next_run_at));
-  const rows = await q<Rule>(`UPDATE savings_rules SET next_run_at=$3, updated_at=now() WHERE id=$1 AND user_id=$2 RETURNING *`, [id, userId, next]);
-  const t = await tenantOf(userId, pool);
-  await audit(t.tenant_id, userId, actor, 'rule.skipped', { rule: id, next_run_at: next });
-  return rows[0];
+  return tx(async (c) => {
+    const r = await getRule(userId, id, c, true);
+    if (r.kind !== 'recurring' || !r.next_run_at) throw badRequest('Only scheduled saves can be skipped');
+    const next = nextRun(r.frequency!, r.day_of_week, r.day_of_month, new Date(r.next_run_at));
+    const rows = await q<Rule>(`UPDATE savings_rules SET next_run_at=$3, updated_at=now() WHERE id=$1 AND user_id=$2 RETURNING *`, [id, userId, next], c);
+    const t = await tenantOf(userId, c);
+    await audit(t.tenant_id, userId, actor, 'rule.skipped', { rule: id, next_run_at: next }, c);
+    return rows[0];
+  });
 }
 
 export async function deleteRule(userId: string, id: string, actor: Actor): Promise<void> {
   await tx(async (c) => {
-    const r = await getRule(userId, id, c);
+    const r = await getRule(userId, id, c, true);
     const t = await tenantOf(userId, c);
     await c.query(`UPDATE contributions SET status='cancelled' WHERE rule_id=$1 AND status='pending'`, [id]);
     await c.query(`DELETE FROM savings_rules WHERE id=$1`, [id]);
@@ -209,15 +218,16 @@ export async function deleteRule(userId: string, id: string, actor: Actor): Prom
 /** Creates pending round-ups for every eligible purchase not yet rounded up, honouring monthly limits. */
 export async function applyRoundUps(userId: string): Promise<{ created: number; totalKurus: number }> {
   const result = await tx(async (c) => {
-    const rules = await q<Rule>(`SELECT * FROM savings_rules WHERE user_id=$1 AND kind='roundup' AND status='active' ORDER BY created_at`, [userId], c);
+    const rules = await q<Rule>(`SELECT * FROM savings_rules WHERE user_id=$1 AND kind='roundup' AND status='active' ORDER BY created_at, id FOR UPDATE`, [userId], c);
     let created = 0;
     let totalKurus = 0;
     for (const rule of rules) {
-      const txns = await q<{ id: string; amount_kurus: number; occurred_at: Date }>(
-        `SELECT t.id, t.amount_kurus, t.occurred_at FROM transactions t
+      const txns = await q<{ id: string; amount_kurus: number; month: string }>(
+        `SELECT t.id, t.amount_kurus, to_char(t.occurred_at AT TIME ZONE 'Europe/Istanbul','YYYY-MM') AS month
+           FROM transactions t
           WHERE t.user_id=$1 AND t.amount_kurus > 0 AND t.occurred_at >= $2
             AND NOT EXISTS (SELECT 1 FROM contributions c WHERE c.rule_id=$3 AND c.transaction_id=t.id)
-          ORDER BY t.occurred_at`,
+          ORDER BY t.occurred_at, t.id`,
         [userId, rule.starts_at, rule.id],
         c,
       );
@@ -226,11 +236,11 @@ export async function applyRoundUps(userId: string): Promise<{ created: number; 
         let amt = roundUp(t.amount_kurus, rule.round_to_kurus!, rule.multiplier);
         if (amt <= 0) continue;
         if (rule.monthly_cap_kurus) {
-          const month = new Date(t.occurred_at).toISOString().slice(0, 7);
+          const month = t.month;
           if (!monthTotals.has(month)) {
             const r = await q<{ s: number }>(
               `SELECT COALESCE(SUM(c.amount_kurus),0)::bigint AS s FROM contributions c JOIN transactions t ON t.id=c.transaction_id
-                WHERE c.rule_id=$1 AND c.status<>'cancelled' AND to_char(t.occurred_at,'YYYY-MM')=$2`,
+                WHERE c.rule_id=$1 AND c.status<>'cancelled' AND to_char(t.occurred_at AT TIME ZONE 'Europe/Istanbul','YYYY-MM')=$2`,
               [rule.id, month],
               c,
             );
@@ -252,28 +262,56 @@ export async function applyRoundUps(userId: string): Promise<{ created: number; 
     }
     return { created, totalKurus };
   });
-  await sweepUser(userId);
+  await sweepQuietly(userId);
   return result;
 }
 
 /**
- * Turns pending saves into real conversions. Saves are batched per destination and bought once the
- * batch reaches the bank's minimum, or immediately when forced (the customer pressed "Save now").
+ * Runs a sweep after money or rules have already been committed. A failure here must not turn a
+ * finished deposit, import or rule change into an error for the caller, or a retry would repeat it.
+ * Pending saves simply wait for the next sweep.
+ */
+export async function sweepQuietly(userId: string): Promise<void> {
+  try {
+    await sweepUser(userId);
+  } catch (e: any) {
+    console.error(`sweep for user ${userId} failed:`, e?.code || e?.message || e);
+  }
+}
+
+/**
+ * Scheduled saves are eligible immediately. Round-ups wait for the destination's minimum batch
+ * unless the customer presses "Save now".
  * If the lira wallet can't cover a batch, it waits until it can.
  */
-export async function sweepUser(userId: string, force = false): Promise<{ converted: number; waiting: number }> {
+export async function sweepUser(userId: string, force = false): Promise<{ converted: number; waiting: number; waitingForPrices: number }> {
   return tx(async (c) => {
-    const u = (await c.query(`SELECT u.id, t.min_purchase_kurus FROM users u JOIN tenants t ON t.id=u.tenant_id WHERE u.id=$1 FOR UPDATE OF u`, [userId])).rows[0];
-    if (!u) return { converted: 0, waiting: 0 };
+    const u = (await c.query(`SELECT u.id, t.min_purchase_kurus, t.assets_enabled FROM users u JOIN tenants t ON t.id=u.tenant_id WHERE u.id=$1 FOR UPDATE OF u`, [userId])).rows[0];
+    if (!u) return { converted: 0, waiting: 0, waitingForPrices: 0 };
     const groups = (
-      await c.query(`SELECT asset, SUM(amount_kurus)::bigint AS total, array_agg(id) AS ids FROM contributions WHERE user_id=$1 AND status='pending' GROUP BY asset ORDER BY asset`, [userId])
-    ).rows as { asset: SaveAsset; total: number; ids: string[] }[];
+      await c.query(`SELECT asset, kind='recurring' AS scheduled, SUM(amount_kurus)::bigint AS total, array_agg(id) AS ids
+        FROM contributions WHERE user_id=$1 AND status='pending'
+        GROUP BY asset, scheduled ORDER BY scheduled DESC, asset`, [userId])
+    ).rows as { asset: SaveAsset; scheduled: boolean; total: number; ids: string[] }[];
     let converted = 0;
     let waiting = 0;
+    let waitingForPrices = 0;
+    const book = groups.length ? await priceBook(c) : null;
     for (const g of groups) {
       const total = Number(g.total);
-      if (!force && total < Number(u.min_purchase_kurus)) {
+      // The bank stopped offering this destination: keep the saves pending rather than fail.
+      if (!(u.assets_enabled as string[]).includes(g.asset)) {
         waiting += total;
+        continue;
+      }
+      if (!g.scheduled && !force && total < Number(u.min_purchase_kurus)) {
+        waiting += total;
+        continue;
+      }
+      // No buying on an out-of-date price: the saves wait for the next sweep with a live one.
+      if (tradeBlock(book!, 'TRY', g.asset)) {
+        waiting += total;
+        waitingForPrices += total;
         continue;
       }
       const b = await balances(userId, c);
@@ -285,27 +323,34 @@ export async function sweepUser(userId: string, force = false): Promise<{ conver
       await c.query(`UPDATE contributions SET status='invested', operation_id=$2 WHERE id = ANY($1::uuid[])`, [g.ids, id]);
       converted += total;
     }
-    return { converted, waiting };
+    return { converted, waiting, waitingForPrices };
   });
 }
 
 /** Job: queue every scheduled save that is due, then convert. */
 export async function runDueRecurring(now = new Date()): Promise<number> {
-  const due = await q<Rule>(`SELECT * FROM savings_rules WHERE kind='recurring' AND status='active' AND next_run_at <= $1 ORDER BY next_run_at LIMIT 500`, [now]);
+  const due = await q<{ id: string }>(`SELECT id FROM savings_rules WHERE kind='recurring' AND status='active' AND next_run_at <= $1 ORDER BY next_run_at LIMIT 500`, [now]);
   const users = new Set<string>();
-  for (const r of due) {
-    await tx(async (c: PoolClient) => {
-      const locked = (await c.query(`SELECT next_run_at FROM savings_rules WHERE id=$1 AND next_run_at <= $2 FOR UPDATE SKIP LOCKED`, [r.id, now])).rows[0];
-      if (!locked) return;
+  let queued = 0;
+  for (const { id } of due) {
+    const userId = await tx(async (c: PoolClient) => {
+      const [r] = await q<Rule>(
+        `SELECT * FROM savings_rules WHERE id=$1 AND kind='recurring' AND status='active' AND next_run_at <= $2 FOR UPDATE SKIP LOCKED`,
+        [id, now], c,
+      );
+      if (!r) return;
       await c.query(`INSERT INTO contributions (id, user_id, rule_id, kind, asset, amount_kurus) VALUES ($1,$2,$3,'recurring',$4,$5)`, [uuid(), r.user_id, r.id, r.asset, r.amount_kurus]);
-      const next = nextRun(r.frequency!, r.day_of_week, r.day_of_month, new Date(Math.max(now.getTime(), new Date(locked.next_run_at).getTime())));
+      const next = nextRun(r.frequency!, r.day_of_week, r.day_of_month, now);
       await c.query(`UPDATE savings_rules SET next_run_at=$2 WHERE id=$1`, [r.id, next]);
+      return r.user_id;
     });
-    users.add(r.user_id);
+    if (userId) {
+      users.add(userId);
+      queued++;
+    }
   }
-  // Scheduled saves don't wait for the minimum: the customer chose that amount.
-  for (const u of users) await sweepUser(u, true);
-  return due.length;
+  for (const u of users) await sweepQuietly(u);
+  return queued;
 }
 
 export async function pendingSummary(userId: string) {

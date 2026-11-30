@@ -65,7 +65,7 @@ consoleRouter.get('/', async (req, res) => {
   }
   const body = html`
   <h1>${req.tenant.name}</h1>
-  <p class="lede">Last 30 days. Values at today's prices.</p>
+  <p class="lede">Last 30 days. Values at the latest prices.</p>
   <section class="kpis">
     <div><span class="label">Customers</span><span class="kpi">${num(c.customers, 0)}</span><span class="hint">${c.new30} new · ${c.with_login} use the app</span></div>
     <div><span class="label">Held for customers</span><span class="kpi">${tryValue(aum)}</span><span class="hint">${units('XAU', heldOf('XAU'))} gold</span></div>
@@ -492,6 +492,8 @@ consoleRouter.post('/banks/:id/toggle', requireOperator, (req, res) =>
     const status = t.status === 'active' ? 'suspended' : 'active';
     await q(`UPDATE tenants SET status=$2, updated_at=now() WHERE id=$1`, [t.id, status]);
     clearTenantCache();
+    // Suspending ends every session of the bank's staff and customers.
+    if (status === 'suspended') await q(`DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE tenant_id=$1 AND NOT is_operator)`, [t.id]);
     await audit(t.id, req.user!.id, 'operator', `tenant.${status}`);
     return `${t.name} is now ${status}.`;
   }),

@@ -30,5 +30,8 @@ export const config = {
   dataRegion: process.env.DATA_REGION || 'eu-central (Frankfurt)',
   runJobs: (process.env.RUN_JOBS || 'true') === 'true',
   sessionDays: 14,
+  // How many proxies in front of the app to trust for the client address (X-Forwarded-For).
+  // Off by default, so nobody can fake their address; Render runs one proxy, so render.yaml sets 1.
+  trustProxy: /^\d+$/.test(process.env.TRUST_PROXY || '') ? Number(process.env.TRUST_PROXY) : false,
   signupsPerHourPerIp: Number(process.env.SIGNUPS_PER_HOUR_PER_IP || 20),
 };
