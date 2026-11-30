@@ -57,10 +57,16 @@ export async function loadContext(req: Request, res: Response, next: NextFunctio
           [tokenHash(raw)],
         )
       )[0];
-      if (s) {
+      const user = s ? await getUser(s.user_id) : undefined;
+      const bank = user ? await getTenant(user.tenant_id) : undefined;
+      if (s && user && !user.is_operator && bank?.status !== 'active') {
+        // The bank was suspended: its staff and customers are signed out on their next request.
+        await q('DELETE FROM sessions WHERE id=$1', [s.id]);
+        res.append('Set-Cookie', `${SID}=; Path=/; Max-Age=0`);
+      } else if (s) {
         req.sid = s.id;
         req.csrf = s.csrf_token;
-        req.user = await getUser(s.user_id);
+        req.user = user;
         if (s.flash) {
           req.flash = s.flash;
           await q('UPDATE sessions SET flash=NULL WHERE id=$1', [s.id]);

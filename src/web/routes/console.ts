@@ -492,6 +492,8 @@ consoleRouter.post('/banks/:id/toggle', requireOperator, (req, res) =>
     const status = t.status === 'active' ? 'suspended' : 'active';
     await q(`UPDATE tenants SET status=$2, updated_at=now() WHERE id=$1`, [t.id, status]);
     clearTenantCache();
+    // Suspending ends every session of the bank's staff and customers.
+    if (status === 'suspended') await q(`DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE tenant_id=$1 AND NOT is_operator)`, [t.id]);
     await audit(t.id, req.user!.id, 'operator', `tenant.${status}`);
     return `${t.name} is now ${status}.`;
   }),
