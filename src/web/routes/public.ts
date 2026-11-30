@@ -176,8 +176,12 @@ publicRouter.post('/reset/:token', async (req, res) => {
 publicRouter.get('/b/:slug', async (req, res) => {
   const t = await tenantBySlug(String(req.params.slug));
   if (!t || t.status !== 'active') throw notFound('No bank with that name');
-  if (req.user && req.user.tenant_id !== t.id) await endSession(req, res);
   chooseBank(res, t.slug);
+  // A plain link must never sign anyone out (any page could embed it). Someone signed in with
+  // another bank stays signed in and is told how to switch.
+  if (req.user && req.user.tenant_id !== t.id) {
+    return flashRedirect(req, res, req.user.role === 'partner_admin' ? '/console' : '/app', 'error', `You're signed in with ${req.tenant.name}. Sign out first to open ${t.name}.`);
+  }
   res.redirect(303, '/');
 });
 
