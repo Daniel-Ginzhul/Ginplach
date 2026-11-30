@@ -213,6 +213,44 @@ test('monthly caps reset at Istanbul midnight and include previous imports', { s
   assert.match(await report(['2025-05-01 04:00,Third,4.00']), /1 round-ups worth ₺0,50/);
 });
 
+test('a scheduled save can retry after funding while a smaller round-up waits', { skip: !process.env.TEST_DATABASE_URL }, async () => {
+  const email = `schedule-${rnd()}@example.com`;
+  const b = await signup(email);
+  await b.post('/app/welcome/rule', {
+    asset: 'XAU', round_to: '500', weekly: '10', include_last_30_days: 'on',
+  }, '/app/welcome?step=2');
+  await b.post('/app/welcome/fund', { amount: '0' }, '/app/welcome?step=3');
+  const today = new Date().toISOString().slice(0, 10);
+  const csv = `Date,Description,Amount\n${today},Coffee,4.00`;
+  await b.post('/app/purchases/import', { csv }, '/app/purchases');
+
+  // Put this rule just ahead of the real worker, then advance the test worker's clock.
+  const due = new Date(Date.now() + 120_000);
+  const { pool } = require('../dist/db/pool');
+  const { runDueRecurring } = require('../dist/services/savings');
+  const client = await pool.connect();
+  try {
+    const { rows: [rule] } = await client.query(`UPDATE savings_rules SET next_run_at=$1
+      WHERE kind='recurring' AND user_id=(SELECT id FROM users WHERE email=$2) RETURNING id, user_id`, [due, email]);
+    await client.query('BEGIN');
+    await client.query('SELECT id FROM savings_rules WHERE id=$1 FOR UPDATE', [rule.id]);
+    await runDueRecurring(due);
+    const skipped = await client.query("SELECT id FROM contributions WHERE rule_id=$1", [rule.id]);
+    assert.equal(skipped.rowCount, 0);
+    await client.query('COMMIT');
+    await runDueRecurring(due);
+    await runDueRecurring(due);
+    const deposit = await b.post('/app/add', { asset: 'TRY', amount: '15' }, '/app/add');
+    assert.equal(deposit.res.status, 303);
+    const { rows } = await client.query('SELECT kind, status FROM contributions WHERE user_id=$1 ORDER BY kind', [rule.user_id]);
+    assert.deepEqual(rows, [{ kind: 'recurring', status: 'invested' }, { kind: 'roundup', status: 'pending' }]);
+  } finally {
+    await client.query('ROLLBACK');
+    client.release();
+    await pool.end();
+  }
+});
+
 test('auth: wrong password, duplicate email, CSRF, logout', async () => {
   const email = `auth-${rnd()}@example.com`;
   const b = await signup(email);

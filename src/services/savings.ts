@@ -271,17 +271,17 @@ export async function applyRoundUps(userId: string): Promise<{ created: number; 
  * finished deposit, import or rule change into an error for the caller, or a retry would repeat it.
  * Pending saves simply wait for the next sweep.
  */
-export async function sweepQuietly(userId: string, force = false): Promise<void> {
+export async function sweepQuietly(userId: string): Promise<void> {
   try {
-    await sweepUser(userId, force);
+    await sweepUser(userId);
   } catch (e: any) {
     console.error(`sweep for user ${userId} failed:`, e?.code || e?.message || e);
   }
 }
 
 /**
- * Turns pending saves into real conversions. Saves are batched per destination and bought once the
- * batch reaches the bank's minimum, or immediately when forced (the customer pressed "Save now").
+ * Scheduled saves are eligible immediately. Round-ups wait for the destination's minimum batch
+ * unless the customer presses "Save now".
  * If the lira wallet can't cover a batch, it waits until it can.
  */
 export async function sweepUser(userId: string, force = false): Promise<{ converted: number; waiting: number; waitingForPrices: number }> {
@@ -289,8 +289,10 @@ export async function sweepUser(userId: string, force = false): Promise<{ conver
     const u = (await c.query(`SELECT u.id, t.min_purchase_kurus, t.assets_enabled FROM users u JOIN tenants t ON t.id=u.tenant_id WHERE u.id=$1 FOR UPDATE OF u`, [userId])).rows[0];
     if (!u) return { converted: 0, waiting: 0, waitingForPrices: 0 };
     const groups = (
-      await c.query(`SELECT asset, SUM(amount_kurus)::bigint AS total, array_agg(id) AS ids FROM contributions WHERE user_id=$1 AND status='pending' GROUP BY asset ORDER BY asset`, [userId])
-    ).rows as { asset: SaveAsset; total: number; ids: string[] }[];
+      await c.query(`SELECT asset, kind='recurring' AS scheduled, SUM(amount_kurus)::bigint AS total, array_agg(id) AS ids
+        FROM contributions WHERE user_id=$1 AND status='pending'
+        GROUP BY asset, scheduled ORDER BY scheduled DESC, asset`, [userId])
+    ).rows as { asset: SaveAsset; scheduled: boolean; total: number; ids: string[] }[];
     let converted = 0;
     let waiting = 0;
     let waitingForPrices = 0;
@@ -302,7 +304,7 @@ export async function sweepUser(userId: string, force = false): Promise<{ conver
         waiting += total;
         continue;
       }
-      if (!force && total < Number(u.min_purchase_kurus)) {
+      if (!g.scheduled && !force && total < Number(u.min_purchase_kurus)) {
         waiting += total;
         continue;
       }
@@ -347,8 +349,7 @@ export async function runDueRecurring(now = new Date()): Promise<number> {
       queued++;
     }
   }
-  // Scheduled saves don't wait for the minimum: the customer chose that amount.
-  for (const u of users) await sweepQuietly(u, true);
+  for (const u of users) await sweepQuietly(u);
   return queued;
 }
 
