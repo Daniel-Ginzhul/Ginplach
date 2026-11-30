@@ -14,6 +14,8 @@ export interface IncomingTxn {
   occurredAt: Date;
 }
 
+const MAX_STATEMENT_ROWS = 5000;
+
 const CATEGORY_RULES: [RegExp, string][] = [
   [/migros|bim\b|bİm|a101|şok|sok market|carrefour|macrofresh|file market|happy center/i, 'groceries'],
   [/getir|yemeksepeti|trendyol yemek|burger|pizza|döner|doner|kebap|restaurant|restoran|lokanta|cafe|kafe/i, 'eating out'],
@@ -34,20 +36,17 @@ export function categorize(merchant: string): string {
 /** Stores purchases idempotently (same id twice is ignored), then applies round-ups. */
 export async function importTransactions(tenantId: string, userId: string, items: IncomingTxn[], origin: 'api' | 'csv', actor: Actor) {
   if (!items.length) throw badRequest('No transactions to import', 'empty_batch');
-  if (items.length > 1000) throw badRequest('Send at most 1000 transactions per request', 'batch_too_large');
+  const limit = origin === 'csv' ? MAX_STATEMENT_ROWS : 1000;
+  if (items.length > limit) throw badRequest(`Send at most ${limit} transactions per import`, 'batch_too_large');
   const result = await tx(async (c) => {
     let inserted = 0;
-    const insertedIds: string[] = [];
     for (const t of items) {
       const r = await c.query(
         `INSERT INTO transactions (id, tenant_id, user_id, external_id, amount_kurus, merchant, category, occurred_at, origin)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (tenant_id, external_id) DO NOTHING RETURNING id`,
         [uuid(), tenantId, userId, t.id, t.amountKurus, t.merchant.slice(0, 120), t.category || categorize(t.merchant), t.occurredAt, origin],
       );
-      if (r.rows[0]) {
-        inserted++;
-        insertedIds.push(r.rows[0].id);
-      }
+      if (r.rows[0]) inserted++;
     }
     await audit(tenantId, userId, actor, 'transactions.imported', { received: items.length, inserted, origin }, c);
     if (inserted) {
@@ -115,9 +114,9 @@ const AMOUNT_HEADERS = /^(tutar|işlem tutarı|islem tutari|amount|tutar \(tl\)|
 export function parseStatement(text: string): ParsedStatement {
   const lines = text.replace(/^﻿/, '').split(/\r?\n/).filter((l) => l.trim());
   if (lines.length < 2) throw badRequest('The file needs a header row and at least one transaction');
-  if (lines.length > 5001) throw badRequest('Statements are limited to 5000 rows per import');
   const headerIdx = lines.findIndex((l) => DATE_HEADERS.test(l.replace(/^"/, '').trim()) || /tarih|date/i.test(l));
   const hi = headerIdx >= 0 ? headerIdx : 0;
+  if (lines.length - hi - 1 > MAX_STATEMENT_ROWS) throw badRequest(`Statements are limited to ${MAX_STATEMENT_ROWS} rows per import`);
   const delim = (lines[hi].match(/;/g) || []).length >= (lines[hi].match(/,/g) || []).length ? ';' : ',';
   const header = splitCsvLine(lines[hi], delim);
   const find = (re: RegExp) => header.findIndex((h) => re.test(h.trim()));

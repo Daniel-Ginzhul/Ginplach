@@ -175,6 +175,44 @@ test('customer: sign up, onboard, deposit, convert, rules, import, goals, export
   assert.match(flashOf((await b.follow(r)).text), /withdraw first/);
 });
 
+test('customer can confirm a 5000-row statement and retry it without duplicates', async () => {
+  const b = await signup(`csv-${rnd()}@example.com`);
+  await b.post('/app/welcome/fund', { amount: '0' }, '/app/welcome?step=3');
+  const rows = Array.from({ length: 5000 }, (_, i) => `2025-04-01,Merchant ${i},10.00`);
+  const csv = ['Date,Description,Amount', ...rows].join('\n');
+  const preview = await b.post('/app/purchases/preview', { csv }, '/app/purchases');
+  assert.match(preview.text, /5000 transactions found/);
+  const imported = await b.post('/app/purchases/import', { csv }, '/app/purchases');
+  assert.match(flashOf((await b.follow(imported)).text), /Imported 5000 purchases/);
+  const retry = await b.post('/app/purchases/import', { csv }, '/app/purchases');
+  assert.match(flashOf((await b.follow(retry)).text), /Imported 0 purchases \(5000 were already here\)/);
+});
+
+test('monthly caps reset at Istanbul midnight and include previous imports', { skip: !process.env.TEST_DATABASE_URL }, async () => {
+  const email = `cap-${rnd()}@example.com`;
+  const b = await signup(email);
+  await b.post('/app/welcome/fund', { amount: '0' }, '/app/welcome?step=3');
+  const rule = await b.post('/app/save', { kind: 'roundup', asset: 'XAU', round_to: '500', monthly_cap: '1' }, '/app/save');
+  assert.equal(rule.res.status, 303);
+  // Backdate this fixture so it exercises a fixed month boundary on every run.
+  const db = new (require('pg').Client)({ connectionString: process.env.TEST_DATABASE_URL });
+  await db.connect();
+  try {
+    const updated = await db.query(`UPDATE savings_rules SET starts_at='2025-04-01T00:00:00Z'
+      WHERE user_id=(SELECT id FROM users WHERE email=$1)`, [email]);
+    assert.equal(updated.rowCount, 1);
+  } finally {
+    await db.end();
+  }
+  const report = async (rows) => {
+    const csv = ['Date,Description,Amount', ...rows].join('\n');
+    const r = await b.post('/app/purchases/import', { csv }, '/app/purchases');
+    return flashOf((await b.follow(r)).text);
+  };
+  assert.match(await report(['2025-04-30 23:59,First,4.00', '2025-05-01 00:01,Second,4.50']), /2 round-ups worth ₺1,50/);
+  assert.match(await report(['2025-05-01 04:00,Third,4.00']), /1 round-ups worth ₺0,50/);
+});
+
 test('auth: wrong password, duplicate email, CSRF, logout', async () => {
   const email = `auth-${rnd()}@example.com`;
   const b = await signup(email);
@@ -290,6 +328,14 @@ test('partner: console, API key, API flows, signed webhooks', { skip: !OPERATOR 
   // Rules + transactions: round to ₺10 (bank default), cap ₺20 a month.
   const rule = await api('POST', '/customers/cust_1/rules', { kind: 'roundup', asset: 'XAU', round_to: '10.00', multiplier: 1, monthly_cap: '20.00' });
   assert.equal(rule.status, 201);
+  const disabled = await api('PATCH', `/customers/cust_1/rules/${rule.body.id}`, { asset: 'USD' });
+  assert.equal(disabled.status, 400);
+  assert.equal(disabled.body.error.code, 'asset_disabled');
+  const invalidDay = await api('POST', '/customers/cust_1/rules', {
+    kind: 'recurring', asset: 'XAU', amount: '20.00', frequency: 'weekly', day_of_week: 1.5,
+  });
+  assert.equal(invalidDay.status, 400);
+  assert.equal(invalidDay.body.error.code, 'invalid_day');
   const now = new Date().toISOString();
   const imp = await api('POST', '/customers/cust_1/transactions', {
     transactions: [
