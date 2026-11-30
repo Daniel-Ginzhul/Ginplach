@@ -68,6 +68,8 @@ export async function loadContext(req: Request, res: Response, next: NextFunctio
       }
     }
     if (req.user) {
+      // Signed-in pages hold balances and personal details: never keep them in a browser or proxy cache.
+      res.set('cache-control', 'no-store');
       req.tenant = (await getTenant(req.user.tenant_id))!;
     } else {
       const host = (req.headers.host || '').split(':')[0];
