@@ -134,6 +134,19 @@ export const pairPriceState = (book: PriceBook, from: Asset, to: Asset, now: Dat
 export const isBookStale = (book: PriceBook, now: Date = new Date()) =>
   (['TRY', 'XAU', 'USDC'] as Asset[]).some((a) => priceState(book, a, now) !== 'live');
 
+/**
+ * Why a trade between two assets must not run on these prices, or null when it may.
+ * Refused: any price it uses is out of date, or is the built-in fallback while the server is meant
+ * to run on live prices. In reference mode (PRICE_MODE=reference, a deliberate offline sandbox) the
+ * fallback is the intended price, so it trades; an old feed price is still refused there.
+ */
+export function tradeBlock(book: PriceBook, from: Asset, to: Asset, mode: 'live' | 'reference' = config.priceMode, now: Date = new Date()): string | null {
+  const states = [from, to].map((a) => priceState(book, a, now));
+  if (states.includes('stale')) return 'Prices are out of date right now, so nothing was converted. Please try again in a few minutes.';
+  if (states.includes('reference') && mode !== 'reference') return 'Prices are not live right now (only a reference price is available), so nothing was converted. Please try again in a few minutes.';
+  return null;
+}
+
 /** The words shown next to a price that is not live. Empty for a live price. */
 export function priceTag(state: PriceState): string {
   if (state === 'stale') return 'out of date';

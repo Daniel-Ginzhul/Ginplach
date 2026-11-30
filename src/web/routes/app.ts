@@ -6,7 +6,7 @@ import { ago, date, dateTime, fullDate, lira, num, parseAmount, parseLiraToKurus
 import { html, raw, SafeHtml } from '../../lib/html';
 import { uuid } from '../../lib/security';
 import { audit } from '../../services/audit';
-import { goldHistory, liraPriceState, pairPriceState, priceBook, PriceBook, priceTag, tryPer } from '../../services/prices';
+import { goldHistory, liraPriceState, pairPriceState, priceBook, PriceBook, priceTag, tradeBlock, tryPer } from '../../services/prices';
 import {
   createRule, deleteRule, getRule, listRules, MULTIPLIERS, pendingSummary, Rule, ROUND_TO_OPTIONS, skipNext, sweepUser, updateRule, WEEKDAYS,
 } from '../../services/savings';
@@ -279,7 +279,10 @@ appRouter.get('/move/quote', async (req, res) => {
   try {
     const { from, to, amount } = parseMove(req, req.query);
     const qt = await previewConversion(req.user!.id, from, to, amount);
-    const tag = priceTag(pairPriceState(await priceBook(), from, to));
+    const book = await priceBook();
+    const blocked = tradeBlock(book, from, to);
+    if (blocked) return res.json({ ok: false, text: blocked.replace(', so nothing was converted', ', so this move cannot go ahead') });
+    const tag = priceTag(pairPriceState(book, from, to));
     res.json({ ok: true, text: `You get about ${units(to, qt.toUnits)}${qt.feeUnits ? `, after a ${units(from, qt.feeUnits)} fee` : ''}.${tag ? ` Priced with a ${tag === 'out of date' ? 'price that is out of date' : tag}.` : ''}` });
   } catch (e: any) {
     res.json({ ok: false, text: e instanceof AppError ? e.message : 'Could not price that right now.' });
@@ -306,6 +309,8 @@ appRouter.post('/move/review', async (req, res) => {
   }
   const [qt, b, book] = await Promise.all([previewConversion(req.user!.id, m.from, m.to, m.amount), balances(req.user!.id), priceBook()]);
   if (b[m.from] + 1e-9 < m.amount) return flashRedirect(req, res, `/app/move?from=${m.from}&to=${m.to}`, 'error', `You have ${units(m.from, b[m.from])}.`);
+  const blocked = tradeBlock(book, m.from, m.to);
+  if (blocked) return flashRedirect(req, res, `/app/move?from=${m.from}&to=${m.to}`, 'error', blocked.replace(', so nothing was converted', ', so this move cannot go ahead'));
   const body = html`
   <a class="back" href="/app/move?from=${m.from}&to=${m.to}">← Change</a>
   <h1>Check and confirm</h1>
@@ -441,6 +446,7 @@ appRouter.post('/save', (req, res) =>
 appRouter.post('/save/now', (req, res) =>
   act(req, res, req.get('referer')?.includes('/app/save') ? '/app/save' : '/app', async () => {
     const r = await sweepUser(req.user!.id, true);
+    if (!r.converted && r.waitingForPrices) throw badRequest(`Prices are out of date right now. ${lira(r.waitingForPrices)} will be saved once they are live again.`);
     if (!r.converted && r.waiting) throw badRequest(`Add lira to your balance first. ${lira(r.waiting)} is waiting.`);
     return r.converted ? `${lira(r.converted)} saved.` : 'Nothing is waiting right now.';
   }),

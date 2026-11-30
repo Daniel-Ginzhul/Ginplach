@@ -218,3 +218,46 @@ test('Fix 6: the API marks each fallback price as not live, and quotes say so to
   assert.equal(q.prices_live, false, `quote: ${JSON.stringify(q)}`);
   assert.equal(q.price_status, 'reference');
 });
+
+// Fix 6b: no trade runs on an out-of-date price. Keep this test last in the file: it makes the gold
+// price out of date in the database for a moment, then puts it back.
+test('Fix 6b: conversions and automatic saves wait while the gold price is out of date', async () => {
+  const { Client } = require('pg');
+  const db = new Client({ connectionString: process.env.DATABASE_URL });
+  await db.connect();
+  const b = await bank(shortSettings(['XAU']));
+  await b.api('POST', '/customers', { external_id: 'stale', email: `stale-${rnd()}@example.com` });
+  await b.api('POST', '/customers/stale/deposits', { asset: 'TRY', amount: '1000.00' });
+  const uid = (await db.query(`SELECT id FROM users WHERE external_ref='stale' AND email LIKE 'stale-%' ORDER BY created_at DESC LIMIT 1`)).rows[0].id;
+  const app = await signup();
+  let w = await app.post('/app/welcome/asset', { asset: 'XAU' }, '/app/welcome');
+  w = await app.post('/app/welcome/rule', { asset: 'XAU', round_to: '500', multiplier: '1', weekly: '' }, w.location);
+  await app.post('/app/welcome/fund', { amount: '1000' }, '/app/welcome?step=3');
+  const latest = (await db.query(`SELECT id, is_reference, fetched_at FROM prices WHERE asset='XAU' ORDER BY fetched_at DESC LIMIT 1`)).rows[0];
+  const ops = async (id) => Number((await db.query(`SELECT COUNT(*) FROM operations WHERE user_id=$1 AND type IN ('conversion','auto_save')`, [id])).rows[0].count);
+  let moved;
+  try {
+    // A price from a feed, last fetched a day ago.
+    await db.query(`UPDATE prices SET is_reference=FALSE, fetched_at=now() - interval '1 day' WHERE id=$1`, [latest.id]);
+
+    const conv = await b.api('POST', '/customers/stale/conversions', { from: 'TRY', to: 'XAU', amount: '100' });
+    assert.equal(conv.status, 409, conv.text);
+    assert.equal(conv.body.error.code, 'prices_not_live');
+    assert.equal(await ops(uid), 0, 'a conversion ran on an out-of-date price');
+
+    await b.api('POST', '/customers/stale/rules', { kind: 'roundup', asset: 'XAU', round_to: '10.00', multiplier: 1 });
+    const imp = await b.api('POST', '/customers/stale/transactions', { transactions: [{ id: 's1', amount: '47.30', merchant: 'Migros', occurred_at: new Date().toISOString() }] });
+    assert.equal(imp.status, 201, 'the purchase import itself still succeeds');
+    assert.equal(await ops(uid), 0, 'an automatic save ran on an out-of-date price');
+    const pending = (await db.query(`SELECT COUNT(*) FROM contributions WHERE user_id=$1 AND status='pending'`, [uid])).rows[0].count;
+    assert.equal(Number(pending), 1, 'the round-up should wait for a live price');
+
+    moved = await app.post('/app/move', { from: 'TRY', to: 'XAU', amount: '100' }, '/app/move');
+    const appUid = (await db.query(`SELECT id FROM users WHERE email=$1`, [app.email])).rows[0].id;
+    assert.equal(await ops(appUid), 0, 'the app moved money on an out-of-date price');
+  } finally {
+    await db.query(`UPDATE prices SET is_reference=$2, fetched_at=$3 WHERE id=$1`, [latest.id, latest.is_reference, latest.fetched_at]);
+    await db.end();
+  }
+  assert.match(flashOf((await app.follow(moved)).text), /out of date/i, 'the app should say why it did not move the money');
+});

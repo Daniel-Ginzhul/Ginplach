@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const { roundUp, nextRun } = require('../dist/services/savings');
 const { parseStatement, statementToTxns } = require('../dist/services/transactions');
 const { parseAmount } = require('../dist/lib/format');
-const { quote, priceState, liraPriceState, isBookStale, priceTag } = require('../dist/services/prices');
+const { quote, priceState, liraPriceState, isBookStale, priceTag, tradeBlock } = require('../dist/services/prices');
 const { signature } = require('../dist/services/webhooks');
 const { contrast } = require('../dist/services/tenants');
 const { hmac } = require('../dist/lib/security');
@@ -133,4 +133,20 @@ test('prices: labels say "out of date" or "reference price, not live", and nothi
   assert.equal(priceTag('live'), '');
   assert.match(priceTag('stale'), /out of date/);
   assert.match(priceTag('reference'), /reference price, not live/);
+});
+
+// Fix 6b: a trade is refused when a price it uses is out of date, and when it uses the built-in
+// fallback price unless the server was started in reference mode on purpose (PRICE_MODE=reference).
+test('prices: trades are refused on an out-of-date price', () => {
+  assert.equal(tradeBlock(timedBook(), 'TRY', 'XAU', 'live'), null, 'live prices trade');
+  assert.match(tradeBlock(timedBook({ XAU: 2 * HOUR }), 'TRY', 'XAU', 'live') || '', /out of date/);
+  assert.match(tradeBlock(timedBook({ TRY: 2 * HOUR }), 'XAU', 'TRY', 'live') || '', /out of date/, 'selling gold for lira uses the lira rate');
+  assert.equal(tradeBlock(timedBook({ TRY: 2 * HOUR }), 'USD', 'XAU', 'live'), null, 'dollars to gold does not use the lira rate');
+  assert.match(tradeBlock(timedBook({ XAU: 2 * HOUR }), 'TRY', 'XAU', 'reference') || '', /out of date/, 'reference mode does not excuse an old feed price');
+  assert.match(tradeBlock(timedBook({ XAU: 2 * HOUR }, ['TRY']), 'TRY', 'XAU', 'reference') || '', /out of date/, 'a fallback lira price does not hide an old gold price');
+});
+
+test('prices: trades on the fallback price are refused unless reference mode is on', () => {
+  assert.match(tradeBlock(timedBook({}, ['XAU']), 'TRY', 'XAU', 'live') || '', /not live/);
+  assert.equal(tradeBlock(timedBook({}, ['TRY', 'XAU']), 'TRY', 'XAU', 'reference'), null);
 });

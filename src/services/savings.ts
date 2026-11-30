@@ -5,6 +5,7 @@ import { badRequest, notFound } from '../lib/errors';
 import { uuid } from '../lib/security';
 import { audit, Actor } from './audit';
 import { balances, convert } from './wallet';
+import { priceBook, tradeBlock } from './prices';
 import { emit } from './webhooks';
 
 export interface Rule {
@@ -275,15 +276,17 @@ export async function sweepQuietly(userId: string, force = false): Promise<void>
  * batch reaches the bank's minimum, or immediately when forced (the customer pressed "Save now").
  * If the lira wallet can't cover a batch, it waits until it can.
  */
-export async function sweepUser(userId: string, force = false): Promise<{ converted: number; waiting: number }> {
+export async function sweepUser(userId: string, force = false): Promise<{ converted: number; waiting: number; waitingForPrices: number }> {
   return tx(async (c) => {
     const u = (await c.query(`SELECT u.id, t.min_purchase_kurus, t.assets_enabled FROM users u JOIN tenants t ON t.id=u.tenant_id WHERE u.id=$1 FOR UPDATE OF u`, [userId])).rows[0];
-    if (!u) return { converted: 0, waiting: 0 };
+    if (!u) return { converted: 0, waiting: 0, waitingForPrices: 0 };
     const groups = (
       await c.query(`SELECT asset, SUM(amount_kurus)::bigint AS total, array_agg(id) AS ids FROM contributions WHERE user_id=$1 AND status='pending' GROUP BY asset ORDER BY asset`, [userId])
     ).rows as { asset: SaveAsset; total: number; ids: string[] }[];
     let converted = 0;
     let waiting = 0;
+    let waitingForPrices = 0;
+    const book = groups.length ? await priceBook(c) : null;
     for (const g of groups) {
       const total = Number(g.total);
       // The bank stopped offering this destination: keep the saves pending rather than fail.
@@ -295,6 +298,12 @@ export async function sweepUser(userId: string, force = false): Promise<{ conver
         waiting += total;
         continue;
       }
+      // No buying on an out-of-date price: the saves wait for the next sweep with a live one.
+      if (tradeBlock(book!, 'TRY', g.asset)) {
+        waiting += total;
+        waitingForPrices += total;
+        continue;
+      }
       const b = await balances(userId, c);
       if (b.TRY * 100 + 1e-6 < total) {
         waiting += total;
@@ -304,7 +313,7 @@ export async function sweepUser(userId: string, force = false): Promise<{ conver
       await c.query(`UPDATE contributions SET status='invested', operation_id=$2 WHERE id = ANY($1::uuid[])`, [g.ids, id]);
       converted += total;
     }
-    return { converted, waiting };
+    return { converted, waiting, waitingForPrices };
   });
 }
 

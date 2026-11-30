@@ -1,10 +1,10 @@
 import { PoolClient } from 'pg';
 import { Db, pool, q, tx } from '../db/pool';
 import { ALL_ASSETS, Asset, ASSETS } from '../lib/assets';
-import { badRequest } from '../lib/errors';
+import { badRequest, conflict } from '../lib/errors';
 import { uuid } from '../lib/security';
 import { audit, Actor } from './audit';
-import { priceBook, quote, Quote, snapshot } from './prices';
+import { priceBook, quote, Quote, snapshot, tradeBlock } from './prices';
 import { emit } from './webhooks';
 import { checkGoals } from './goals';
 import { sweepQuietly } from './savings';
@@ -102,6 +102,8 @@ export async function convert(userId: string, from: Asset, to: Asset, unitsIn: n
     const b = await balances(userId, c);
     if (b[from] + 1e-9 < units) throw badRequest(`Not enough ${ASSETS[from].short.toLowerCase()} for that`, 'insufficient_funds');
     const book = await priceBook(c);
+    const blocked = tradeBlock(book, from, to);
+    if (blocked) throw conflict(blocked, 'prices_not_live');
     const qt = quote(book, from, to, units, t.spread_bps);
     if (qt.toUnits <= 0) throw badRequest('Amount is too small to convert', 'invalid_amount');
     const id = await insertOperation(c, {
