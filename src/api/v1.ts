@@ -92,7 +92,7 @@ const unitsOut = (a: Asset, n: number) => money(n, a === 'XAU' || a === 'USDC' |
 
 async function customer(req: Request): Promise<User> {
   const ext = String(req.params.externalId || '');
-  const u = (await q<User>(`SELECT * FROM users WHERE tenant_id=$1 AND external_ref=$2`, [req.apiTenant!.id, ext]))[0];
+  const u = (await q<User>(`SELECT * FROM users WHERE tenant_id=$1 AND external_ref=$2 AND role='customer' AND NOT is_operator`, [req.apiTenant!.id, ext]))[0];
   if (!u) throw notFound(`No customer with external_id "${ext}"`);
   return u;
 }
@@ -221,6 +221,8 @@ apiRouter.post('/customers', async (req, res) => {
   let u: User;
   let created = false;
   if (existing[0]) {
+    // Bank staff and the operator are not customers: the API must never link or touch their accounts.
+    if (existing[0].role !== 'customer' || existing[0].is_operator) throw new AppError(409, 'email_not_available', 'That email belongs to a staff account, not a customer');
     if (existing[0].external_ref && existing[0].external_ref !== ext) throw new AppError(409, 'conflict', 'That email is already linked to another external_id');
     u = (await q<User>(`UPDATE users SET external_ref=$2, full_name=CASE WHEN $3<>'' THEN $3 ELSE full_name END, phone=COALESCE($4, phone), updated_at=now() WHERE id=$1 RETURNING *`, [existing[0].id, ext, name, phone]))[0];
   } else {
